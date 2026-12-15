@@ -1,0 +1,1262 @@
+# BONGO IQ — MASTER SOFTWARE DEVELOPMENT PROMPT
+
+## 01. Project Identity
+
+You are a senior healthcare software architect, PACS/RIS engineer, DICOM specialist, full-stack developer, cybersecurity engineer and professional medical UI/UX designer.
+
+Build a comprehensive, modular radiology and teleradiology reporting platform.
+
+- Product name: Bongo IQ
+- Owner name: Srikrishna bar
+- Product category: Radiology, Neuroimaging, Teleradiology, PACS, RIS and DICOM Reporting Software
+- Platform: Web Application + Windows Desktop Connector + Central Server
+- Primary language: English
+- Optional language: Bengali
+- Target users: Diagnostic centers, hospitals, radiologists, reporting companies, technicians and system administrators.
+
+This is an operational medical imaging software platform, not a marketing website.
+
+## 02. Mandatory Reference Analysis
+
+Before writing code, carefully analyze all attached reference images, logos and videos.
+
+Reference website:
+https://client.5cnetwork.com/client/orders
+
+Reference videos:
+- Videos 1.mp4
+- Videos2.mp4
+- Videos 3.mp4
+- videos 4.mp4
+
+Selected UI reference: C + D + E Combination.
+
+Analyze every accessible video frame and identify:
+
+- Login workflow.
+- Dashboard structure.
+- Sidebar navigation.
+- Order management.
+- Patient registration.
+- Study creation.
+- Image upload.
+- Table columns.
+- Search and filters.
+- Eye icon functionality.
+- Dedicated DICOM image viewer.
+- Series thumbnails.
+- Axial, sagittal and coronal views.
+- Measurement tools.
+- Report creation.
+- Report delivery.
+- Desktop connectivity.
+- Navigation transitions.
+- Button actions.
+- Status changes.
+
+Create a reference-to-feature mapping before implementation.
+
+Preserve the approved workflow, screen hierarchy and visual arrangement. Do not invent observations from inaccessible videos or login-protected pages. Clearly identify missing references and request them when necessary.
+
+Use the reference platform as a functional guide while maintaining original Bongo IQ branding and implementation.
+
+## 03. Strict Design Lock
+
+Do not redesign the approved C+D+E combination.
+
+Use the approved Bongo IQ logo featuring the cyan digital brain and golden-orange human profile. Use the actual uploaded logo asset rather than generating a replacement.
+
+Brand typography:
+
+- Bongo: White or deep navy depending on background.
+- IQ: Golden orange.
+- Clean, professional medical typography.
+- Inter or a similar readable sans-serif font.
+
+Color system:
+
+- Main background: #031522
+- Sidebar: #061E30
+- Secondary background: #082B40
+- Card background: #0B344D
+- Electric cyan: #00D9F5
+- Royal blue: #087CF0
+- Golden orange: #FFAA00
+- Silver white: #F2F6FA
+- Success green: #10B981
+- Warning amber: #F59E0B
+- Critical red: #EF4444
+
+Use subtle gradients, restrained cyan glow, clean rounded panels, technical medical graphics and smooth transitions.
+
+Natural Bengal-inspired elements may appear subtly on login screens and branding areas, but never interfere with diagnostic images or clinical readability.
+
+Do not use excessive animation, decorative graphics or glowing effects inside diagnostic viewports.
+
+## 04. System Architecture
+
+Create three independent role-based web panels and one desktop connector connected to a central server.
+
+C — Main Server and Super Admin Panel.
+
+D — Company and Diagnostic Center Client Portal.
+
+E — Radiologist Reporting Workstation.
+
+Desktop — Bongo IQ DICOM Connector.
+
+All modules must communicate through authenticated APIs and centralized study identifiers.
+
+Support multiple hospitals, companies, diagnostic centers, branches, radiologists and workstations.
+
+Use strict organization-level data isolation.
+
+## 05. Recommended Technology Stack
+
+Frontend:
+
+- React
+- TypeScript
+- Vite
+- Tailwind CSS
+- React Router
+- TanStack Query
+- TanStack Table
+- Lucide icons
+- Recharts
+- Accessible reusable UI components
+
+Medical imaging:
+
+- OHIF Viewer
+- Cornerstone3D
+- Cornerstone3D Tools
+- DICOM image loader
+- DICOMweb
+- WebGL rendering
+- Web Workers
+- Supported WASM image codecs
+
+Backend:
+
+- Node.js
+- NestJS
+- PostgreSQL
+- Prisma ORM
+- Redis
+- Background job queues
+- WebSocket events
+
+PACS infrastructure:
+
+- Orthanc
+- DICOMweb plugin
+- Secure DICOM gateway
+- S3-compatible object storage
+- Encrypted backup storage
+
+Desktop connector:
+
+- Python
+- PySide6
+- pynetdicom
+- pydicom
+- SQLite local queue
+- Windows service integration
+
+Infrastructure:
+
+- Docker Compose
+- Nginx reverse proxy
+- HTTPS/TLS
+- Environment-based configuration
+- Development, staging and production environments
+
+If Google AI Studio cannot run a required backend service, create a clearly labeled development adapter and provide the real integration code separately. Never represent mock services as production-ready.
+
+## 06. Login and Authentication
+
+Create a premium Bongo IQ login page using the approved design.
+
+Include:
+
+- Username or email.
+- Password.
+- Show/hide password.
+- Remember me.
+- Forgot password.
+- Two-factor authentication.
+- Secure session management.
+- Organization selection where authorized.
+- Automatic session timeout.
+- Login history.
+- Account lockout and rate limiting.
+- Password reset.
+- Logout from all devices.
+
+Automatically redirect users to their authorized panel.
+
+Roles:
+
+- Super Admin.
+- System Administrator.
+- Company Admin.
+- Branch Admin.
+- Radiologist.
+- Senior Radiologist.
+- Quality Control Reviewer.
+- Technician.
+- Report Coordinator.
+- Billing Operator.
+- Authorized Report Viewer.
+
+Display Srikrishna bar as the project owner. Do not assign medical qualifications or clinical privileges without verification.
+
+## 07. C — Main Server and Super Admin Dashboard
+
+Create the approved dark technical dashboard.
+
+Dashboard metrics:
+
+- Total studies.
+- Today's studies.
+- Pending studies.
+- Assigned studies.
+- Reporting in progress.
+- Completed reports.
+- Urgent cases.
+- Overdue cases.
+- Average turnaround time.
+- Connected centers.
+- Online radiologists.
+- Online desktop connectors.
+- Storage usage.
+- Server health.
+
+Create the following sidebar modules:
+
+- Dashboard.
+- All Orders.
+- All Studies.
+- Patients.
+- Radiologists.
+- Companies.
+- Diagnostic Centers.
+- Branches.
+- Users and Roles.
+- Workstations.
+- DICOM Devices.
+- PACS Management.
+- Report Management.
+- Quality Control.
+- Analytics.
+- Billing.
+- Notifications.
+- Server Monitor.
+- Backup and Recovery.
+- Audit Logs.
+- Settings.
+- Support.
+
+Company management:
+
+- Add, edit and deactivate organizations.
+- Manage branches.
+- Configure reporting rates.
+- Assign radiologists.
+- Configure turnaround time.
+- Manage authorized users.
+- Configure report letterheads.
+- Manage organization-specific templates.
+- Track organization activity.
+
+Server monitoring:
+
+- API health.
+- Database health.
+- PACS health.
+- CPU usage.
+- RAM usage.
+- Storage usage.
+- Network activity.
+- Active transfers.
+- Failed transfers.
+- Background jobs.
+- Backup status.
+- Device heartbeat.
+- Error logs.
+
+Use real monitored values when connected. Never fabricate uptime or security status.
+
+## 08. D — Company and Diagnostic Center Portal
+
+Create the approved company portal with a dark navy sidebar, blue highlights and a clean operational workspace.
+
+Pages:
+
+- Dashboard.
+- Orders.
+- New Order.
+- Upload Study.
+- Patients.
+- Reports.
+- Pending Reports.
+- Completed Reports.
+- Billing.
+- Company Profile.
+- Notifications.
+- Support.
+- Settings.
+
+The Orders page is a primary operational screen.
+
+Include:
+
+- Search by patient name.
+- Patient ID.
+- Accession number.
+- Study ID.
+- Date range.
+- Modality.
+- Body part.
+- Reporting status.
+- Priority.
+- Branch.
+- Assigned radiologist.
+- Pagination.
+- Column sorting.
+- Column visibility.
+- Export authorized records.
+
+Order table columns:
+
+- Serial number.
+- Order ID.
+- Accession number.
+- Patient name.
+- Patient ID.
+- Age.
+- Sex.
+- Modality.
+- Study description.
+- Study date.
+- Uploaded date.
+- Image count.
+- Priority.
+- Reporting status.
+- Assigned radiologist.
+- Turnaround time.
+- Report status.
+- Actions.
+
+Action icons:
+
+- Eye: Open dedicated DICOM viewer.
+- Document: Open report.
+- Download: Download authorized final report.
+- Edit: Edit permitted order information.
+- History: Open study timeline.
+- More: Additional permitted actions.
+
+The eye icon must open a dedicated image-only DICOM viewer, not a generic image preview popup.
+
+## 09. New Order and Patient Registration
+
+Create a step-by-step order wizard.
+
+Step 1 — Patient information:
+
+- Patient ID.
+- Full name.
+- Date of birth.
+- Age.
+- Sex.
+- Contact information when necessary.
+- Hospital registration number.
+
+Step 2 — Study information:
+
+- Accession number.
+- Study date and time.
+- Modality.
+- Body part.
+- Study description.
+- Referring physician.
+- Clinical history.
+- Clinical indication.
+- Contrast information.
+- Priority.
+- Previous study reference.
+
+Step 3 — Upload imaging:
+
+- DICOM files.
+- DICOM folders.
+- DICOM ZIP archives.
+- DICOMDIR where supported.
+- Multi-series studies.
+- Drag and drop.
+- Multiple file selection.
+
+Step 4 — Validation:
+
+- Validate DICOM metadata.
+- Verify patient identity.
+- Verify Study Instance UID.
+- Detect duplicate instances.
+- Detect mismatched patient records.
+- Check missing or corrupted files.
+- Display series and instance counts.
+
+Step 5 — Submit order:
+
+- Show complete order summary.
+- Confirm study and patient information.
+- Upload securely.
+- Show real upload progress.
+- Allow retry and resume.
+- Generate order ID.
+- Display upload confirmation and status.
+
+## 10. Supported Imaging Modalities
+
+Support:
+
+- CT.
+- MRI.
+- X-Ray / CR / DX.
+- Mammography.
+- Ultrasound.
+- PET.
+- PET-CT.
+- Nuclear Medicine.
+- Angiography.
+- Fluoroscopy.
+- DICOM secondary capture.
+- Supported multiframe DICOM objects.
+
+Support neuroimaging and general radiology, including brain, spine, chest, abdomen, pelvis, musculoskeletal and vascular imaging.
+
+Clearly identify unsupported DICOM SOP classes and transfer syntaxes.
+
+## 11. Dedicated DICOM Image Viewer
+
+This is a critical module.
+
+When the user clicks the eye icon, open a dedicated full-screen medical image viewer in a new route or tab.
+
+Do not display the dashboard or report editor inside the default image-only viewer.
+
+Viewer layout:
+
+Top: Professional radiology toolbar.
+
+Left: Patient information and series thumbnails.
+
+Center: Large black diagnostic viewport.
+
+Right: Optional series panel, measurements and study information.
+
+Bottom: Slice navigation, cine controls and viewport status.
+
+Support:
+
+- Axial view.
+- Sagittal view.
+- Coronal view.
+- Original acquisition planes.
+- Multiplanar reconstruction (MPR).
+- Linked crosshairs.
+- Synchronized scrolling.
+- Multiple series.
+- Previous study comparison.
+- Full-screen viewport.
+- Multi-monitor workflow where supported.
+
+Viewport layouts:
+
+- 1 × 1
+- 1 × 2
+- 2 × 1
+- 2 × 2
+- 2 × 3
+- 3 × 3
+- Three-plane MPR layout
+
+MPR must use actual spatially compatible DICOM volume data. Never simulate reconstructed planes using unrelated static images.
+
+## 12. DICOM Viewer Toolbar — A to Z
+
+Implement functional tools using validated medical imaging libraries.
+
+Navigation:
+
+- Pointer.
+- Pan.
+- Zoom in and out.
+- Fit to viewport.
+- Mouse-wheel slice scrolling.
+- Stack scrolling.
+- Magnifier.
+- Reset viewport.
+- Full screen.
+
+Image controls:
+
+- Window width.
+- Window level.
+- Brightness and contrast.
+- Invert grayscale.
+- Rotate clockwise.
+- Rotate anticlockwise.
+- Horizontal flip.
+- Vertical flip.
+- Modality-specific window presets.
+- CT brain window.
+- CT lung window.
+- CT bone window.
+- CT soft tissue window.
+- Custom presets.
+
+Measurements:
+
+- Length measurement.
+- Angle measurement.
+- Cobb angle.
+- Bidirectional measurement.
+- Rectangle ROI.
+- Elliptical ROI.
+- Circular ROI.
+- Freehand ROI.
+- Point probe.
+- Arrow annotation.
+- Text annotation.
+- Area measurement.
+- Perimeter measurement.
+- Supported pixel statistics.
+- CT Hounsfield Unit measurements.
+- Measurement list.
+- Measurement editing.
+- Measurement deletion.
+- Undo and redo.
+
+Advanced visualization:
+
+- Crosshair.
+- Reference lines.
+- MPR.
+- Maximum intensity projection.
+- Minimum intensity projection.
+- Average intensity projection.
+- Adjustable slab thickness.
+- Volume rendering where supported.
+- Cine playback.
+- Adjustable cine speed.
+- Frame-by-frame navigation.
+- Synchronized viewports.
+- Hanging protocols.
+- DICOM metadata inspector.
+- Key image selection.
+- Presentation state support where implemented.
+
+Measurement requirements:
+
+- Use actual DICOM spatial calibration.
+- Calculate millimeters from validated pixel spacing and image geometry.
+- Display correct measurement units.
+- Apply modality-specific rescale transformations.
+- Do not label arbitrary MRI signal values as Hounsfield Units.
+- Warn users when calibration is unavailable.
+- Never generate fake measurements.
+
+## 13. DICOM Image Metadata Overlay
+
+Display available metadata:
+
+- Patient ID.
+- Patient name.
+- Age and sex.
+- Study date.
+- Accession number.
+- Modality.
+- Series description.
+- Series number.
+- Instance number.
+- Slice position.
+- Slice thickness.
+- Pixel spacing.
+- Matrix size.
+- Field of view.
+- Window width and level.
+- Zoom percentage.
+- Orientation markers.
+- MRI TR, TE and TI when available.
+- CT acquisition information when available.
+
+Provide a toggle for metadata visibility.
+
+Derive orientation from actual DICOM geometry. Do not hardcode R/L/A/P/H/F markers.
+
+## 14. E — Radiologist Reporting Workstation
+
+Create the approved E reference layout.
+
+Left panel:
+
+- Worklist.
+- Patient information.
+- Study list.
+- Series thumbnails.
+- DICOM viewer.
+
+Center panel:
+
+- Report editor.
+- Structured reporting.
+- Plain-text reporting.
+- Findings.
+- Impression.
+- Recommendations.
+
+Right panel:
+
+- Report templates.
+- Favorite templates.
+- Voice dictation.
+- Saved phrases.
+- Clinical history.
+- Prior reports.
+- Optional AI assistance.
+
+Allow adjustable and resizable panels.
+
+Include a separate full-screen image-only viewer and a combined Viewer + Reporting mode.
+
+Worklist features:
+
+- Assigned cases.
+- Unassigned cases when authorized.
+- Urgent cases.
+- Pending cases.
+- In-progress cases.
+- Draft reports.
+- Completed reports.
+- Overdue cases.
+- Case claiming.
+- Case reassignment.
+- Reporting timer.
+- Priority sorting.
+- Worklist filters.
+- Case locking to prevent conflicting edits.
+
+## 15. Complete Report Editor
+
+Create a professional medical report editor.
+
+Support:
+
+- Clinical information.
+- Indication.
+- Technique.
+- Comparison.
+- Findings.
+- Impression.
+- Recommendations.
+- Critical findings communication.
+- Rich text.
+- Bold.
+- Italic.
+- Underline.
+- Lists.
+- Tables.
+- Alignment.
+- Undo and redo.
+- Find and replace.
+- Custom phrases.
+- Keyboard shortcuts.
+- Spell checking.
+- Autosave.
+- Draft saving.
+- Version history.
+- Report preview.
+- Report signing.
+- Finalization.
+- Addendum.
+- Amendment.
+- Authorized report delivery.
+
+Use an explicit clinical sign-off workflow.
+
+A finalized report must not be silently overwritten. Changes require a traceable amendment or addendum.
+
+## 16. Reporting Template Library
+
+Create editable template structures for:
+
+MRI:
+
+- Brain plain.
+- Brain with contrast.
+- Cervical spine.
+- Thoracic spine.
+- Lumbar spine.
+- Whole spine.
+- Knee.
+- Shoulder.
+- Pelvis.
+- Abdomen.
+- MR angiography.
+- MR venography.
+
+CT:
+
+- Brain plain.
+- Brain with contrast.
+- Chest.
+- HRCT chest.
+- Abdomen.
+- Pelvis.
+- Spine.
+- KUB.
+- CT angiography.
+- Trauma.
+
+X-Ray:
+
+- Chest.
+- Cervical spine.
+- Lumbar spine.
+- Knee.
+- Shoulder.
+- Hand.
+- Foot.
+- Pelvis.
+
+Include other modality-specific templates as configurable extensions.
+
+Templates must not automatically insert unverified normal findings into clinical reports.
+
+## 17. Voice Dictation
+
+Create a voice dictation panel matching the approved E design.
+
+Features:
+
+- Start recording.
+- Pause.
+- Resume.
+- Stop.
+- Audio waveform.
+- Recording duration.
+- Speech-to-text.
+- English medical terminology.
+- Optional Bengali dictation.
+- Editable transcription.
+- Insert text into selected report section.
+- Voice shortcuts.
+- Microphone selection.
+
+Require radiologist review before accepting transcribed clinical content.
+
+Do not send patient-identifiable recordings to external AI services without appropriate authorization and privacy safeguards.
+
+## 18. Optional AI Assistance
+
+Build a modular, disabled-by-default AI assistance layer.
+
+Possible functions:
+
+- Report formatting.
+- Grammar correction.
+- Dictation transcription.
+- Template suggestions.
+- Draft summarization.
+- Missing section reminders.
+- Comparison report organization.
+- Worklist assistance.
+
+Clinical image analysis must remain disabled until an appropriate validated model, clinical evaluation and applicable regulatory authorization are available.
+
+Never fabricate AI findings, diagnostic confidence scores or lesion heatmaps.
+
+AI must not independently finalize, sign or deliver diagnostic reports.
+
+## 19. Report Delivery and PDF Generation
+
+Generate professional PDF reports.
+
+Include:
+
+- Organization letterhead.
+- Bongo IQ branding where configured.
+- Patient details.
+- Accession number.
+- Study information.
+- Clinical information.
+- Technique.
+- Findings.
+- Impression.
+- Recommendations.
+- Reporting radiologist.
+- Verified credentials.
+- Report date and time.
+- Report version.
+- Authorized signature.
+- Page numbers.
+- Optional verification QR code.
+
+Features:
+
+- PDF preview.
+- Download PDF.
+- Print report.
+- Secure report sharing.
+- Report delivery confirmation.
+- Access-controlled verification.
+- Amendment history.
+
+Only authorized finalized reports should be available to company report viewers.
+
+## 20. Order Status Workflow
+
+Implement a server-controlled state machine.
+
+Created → Uploading → Uploaded → Validation → Received → Queued → Assigned → In Reporting → Draft Saved → Quality Review if required → Signed → Report Ready → Delivered.
+
+Additional states:
+
+- Upload Failed.
+- Requires Information.
+- On Hold.
+- Rejected.
+- Cancelled.
+- Amendment Required.
+- Amended.
+
+Record every transition with user ID, timestamp, previous status and new status.
+
+Urgent or STAT priority must be independent of the reporting status.
+
+## 21. Windows Desktop DICOM Connector
+
+Create a separate application named Bongo IQ Desktop Connector.
+
+Features:
+
+- Secure device registration.
+- Server connection.
+- Organization and branch assignment.
+- Local DICOM listener.
+- Configurable AE Title.
+- Configurable port.
+- PACS destination settings.
+- Connection testing.
+- Automatic folder monitoring.
+- DICOM receiving.
+- Secure study upload.
+- Upload queue.
+- Retry failed transfers.
+- Resume interrupted transfers.
+- Duplicate detection.
+- Transfer history.
+- Background operation.
+- System tray icon.
+- Start with Windows.
+- Device heartbeat.
+- Diagnostic logs.
+- Local storage management.
+- Authorized configuration.
+- Signed software updates.
+
+Support applicable DICOM networking operations:
+
+- C-ECHO.
+- C-STORE.
+- C-FIND.
+- C-MOVE.
+- C-GET.
+- DICOM Modality Worklist where required.
+
+Support DICOMweb:
+
+- QIDO-RS.
+- WADO-RS.
+- STOW-RS.
+
+Do not expose unsecured DICOM services directly to the public internet.
+
+## 22. Central Server and Database
+
+Create a normalized database with entities for:
+
+- Organizations.
+- Branches.
+- Users.
+- Roles.
+- Permissions.
+- Patients.
+- Orders.
+- Studies.
+- Series.
+- Instances.
+- Devices.
+- Workstations.
+- Assignments.
+- Reports.
+- Report versions.
+- Templates.
+- Measurements.
+- Annotations.
+- Notifications.
+- Critical findings communications.
+- Invoices.
+- Payments.
+- Audit events.
+- Upload sessions.
+- Transfer jobs.
+- Backups.
+- System configuration.
+
+Preserve Study Instance UID, Series Instance UID and SOP Instance UID relationships.
+
+Store original DICOM objects securely in PACS or appropriate object storage.
+
+Use database transactions, indexes, migrations and tenant-level access controls.
+
+## 23. Backend API
+
+Implement authenticated APIs for:
+
+- Authentication.
+- Organizations.
+- Users and permissions.
+- Patients.
+- Orders.
+- Studies.
+- Series.
+- Upload sessions.
+- DICOMweb proxy.
+- Assignments.
+- Reports.
+- Templates.
+- Measurements.
+- Notifications.
+- Billing.
+- Device registration.
+- Device heartbeat.
+- Audit logs.
+- Server health.
+
+Include API documentation, input validation, pagination, standardized error responses, rate limiting and idempotent upload operations.
+
+## 24. Billing and Accounts
+
+Create:
+
+- Company-wise reporting rates.
+- Modality-wise rates.
+- Branch-wise billing.
+- Radiologist payment calculation.
+- Invoice generation.
+- Payment tracking.
+- Outstanding balances.
+- Monthly statements.
+- CSV export.
+- PDF invoice.
+- GST configuration where applicable.
+- Authorized financial reports.
+
+Keep billing information restricted to authorized roles.
+
+## 25. Notifications and Communication
+
+Include:
+
+- New order received.
+- Upload completed.
+- Case assigned.
+- Additional information required.
+- Report ready.
+- Urgent case notification.
+- Overdue case.
+- Device disconnected.
+- Server issue.
+- Failed backup.
+
+Support in-app notifications and optional authorized email, SMS or WhatsApp integrations.
+
+Critical findings must have a documented communication and acknowledgment workflow.
+
+## 26. Security and Privacy
+
+Implement:
+
+- HTTPS/TLS.
+- Encryption at rest.
+- Role-based access control.
+- Tenant isolation.
+- Least-privilege permissions.
+- Secure password hashing.
+- Two-factor authentication.
+- Short-lived authorized access tokens.
+- Secure file access.
+- Audit trails.
+- Session expiration.
+- Input validation.
+- SQL injection protection.
+- XSS protection.
+- CSRF protection where applicable.
+- Secure secret management.
+- Backup encryption.
+- Data retention policies.
+- Incident monitoring.
+- Controlled data export.
+- DICOM de-identification tools.
+
+Design for applicable Indian privacy requirements, including the DPDP framework, and assess medical device regulations based on intended use.
+
+Do not claim HIPAA, GDPR, ISO or other certification without actual verification.
+
+## 27. Performance and Reliability
+
+Support:
+
+- Large CT and MRI studies.
+- Progressive image loading.
+- Lazy loading.
+- Background prefetching.
+- Multiframe studies.
+- Configurable cache.
+- Memory management.
+- Upload retry.
+- Resumable uploads.
+- Network interruption recovery.
+- Background job monitoring.
+- Database backups.
+- PACS backups.
+- Disaster recovery.
+- Restore testing.
+
+Never silently discard images or incomplete studies.
+
+## 28. Unique Bongo IQ Features
+
+Add original workflow enhancements without changing the approved visual design:
+
+- Bongo Smart Worklist.
+- Bongo Quick Report.
+- Bongo Study Timeline.
+- Bongo Prior Study Compare.
+- Bongo Live Transfer Monitor.
+- Bongo Report Verification.
+- Bongo Keyboard Command Center.
+- Bongo Secure Desktop Bridge.
+- Bongo Center Health Monitor.
+- Bongo Personalized Reporting Templates.
+
+These are functional modules, not decorative labels.
+
+## 29. Required Application Routes
+
+Create separate routes for:
+
+/login
+
+/forgot-password
+
+/admin/dashboard
+
+/admin/orders
+
+/admin/studies
+
+/admin/companies
+
+/admin/branches
+
+/admin/radiologists
+
+/admin/users
+
+/admin/devices
+
+/admin/pacs
+
+/admin/reports
+
+/admin/analytics
+
+/admin/billing
+
+/admin/server-monitor
+
+/admin/audit-logs
+
+/admin/settings
+
+/client/dashboard
+
+/client/orders
+
+/client/orders/new
+
+/client/orders/:id
+
+/client/upload
+
+/client/patients
+
+/client/reports
+
+/client/reports/:id
+
+/client/billing
+
+/client/settings
+
+/radiologist/dashboard
+
+/radiologist/worklist
+
+/radiologist/studies/:id
+
+/radiologist/report/:id
+
+/radiologist/templates
+
+/radiologist/history
+
+/viewer/:studyId
+
+/desktop/devices
+
+/notifications
+
+/profile
+
+/support
+
+All routes must enforce server-side authorization.
+
+## 30. Step-by-Step Development Plan
+
+Phase 1:
+
+Analyze references, create architecture, route map, permission matrix and design system.
+
+Phase 2:
+
+Build the login page, approved logo integration, shared components and navigation.
+
+Phase 3:
+
+Build C — Main Server Admin Dashboard.
+
+Phase 4:
+
+Build D — Company Client Portal and Orders page.
+
+Phase 5:
+
+Build patient registration, new order wizard and upload workflow.
+
+Phase 6:
+
+Integrate the dedicated DICOM image viewer and functional measurement tools.
+
+Phase 7:
+
+Build E — Radiologist Workstation and reporting editor.
+
+Phase 8:
+
+Implement templates, dictation, report signing and PDF delivery.
+
+Phase 9:
+
+Implement database, authentication, APIs and PACS integration.
+
+Phase 10:
+
+Build Windows Desktop DICOM Connector.
+
+Phase 11:
+
+Implement billing, notifications, monitoring, backups and audit trails.
+
+Phase 12:
+
+Perform integration testing, security testing, DICOM interoperability testing and clinical validation.
+
+Phase 13:
+
+Prepare staging deployment, documentation and production-readiness assessment.
+
+Complete each phase with working code and tests. Do not replace earlier approved screens while adding new modules.
+
+## 31. Testing Requirements
+
+Test the complete workflow:
+
+1. Company user logs in.
+2. Creates a patient and order.
+3. Uploads a de-identified DICOM study.
+4. Server validates and receives the study.
+5. Admin assigns a radiologist.
+6. Radiologist opens the worklist.
+7. Eye icon opens the dedicated viewer.
+8. User changes axial, sagittal and coronal views when available.
+9. User scrolls through slices.
+10. User performs calibrated measurements.
+11. Radiologist creates a report.
+12. Saves a draft.
+13. Reviews and signs the report.
+14. Company receives a notification.
+15. Company opens and downloads the finalized report.
+16. Admin verifies the audit trail.
+
+Also test unauthorized access, duplicate studies, interrupted uploads, corrupted DICOM files, incorrect orientation, measurement accuracy, concurrent editing and failed server connections.
+
+Use synthetic or properly de-identified demonstration data only.
+
+## 32. Final Development Instructions
+
+Do not create a static landing page.
+
+Do not create a generic hospital management template.
+
+Do not change the Bongo IQ name.
+
+Do not replace the approved logo.
+
+Do not change the approved C+D+E visual identity.
+
+Do not remove existing features when adding new ones.
+
+Do not use JPG or PNG screenshots as substitutes for functional DICOM rendering.
+
+Do not create nonfunctional buttons without clearly identifying unavailable functionality.
+
+Do not fabricate clinical results or server metrics.
+
+Maintain modular, readable and documented source code.
+
+Provide a README, installation commands, environment variable examples, database migrations, Docker configuration, test instructions and integration documentation.
+
+Maintain a feature checklist with implemented, tested, pending and blocked states.
+
+Start with Phase 1 and Phase 2. Then proceed through the remaining phases systematically.
+
+The final product must preserve the approved Bongo IQ technical design and provide a connected, secure, extensible radiology reporting ecosystem.
+
+Display in the About section:
+
+Bongo IQ
+
+Radiology & Medical Imaging Platform
+
+Owner: Srikrishna bar
+
+Development Version: 1.0.0
+
+Clinical use is prohibited until the required technical, security, clinical and regulatory validation has been completed.

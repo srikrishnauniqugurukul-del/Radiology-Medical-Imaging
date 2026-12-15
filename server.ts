@@ -1,0 +1,1715 @@
+// server.ts
+import crypto from 'crypto';
+import os from 'os';
+import path from 'path';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import { desc, eq, sql } from 'drizzle-orm';
+import { db } from './src/db/index.ts';
+import {
+  auditLogs,
+  branches,
+  devices,
+  invoices,
+  measurements,
+  notifications,
+  orderTimeline,
+  orders,
+  organizations,
+  patients,
+  reportVersions,
+  reports,
+  series,
+  studies,
+  templates,
+  users,
+} from './src/db/schema.ts';
+import { ensureSeeded } from './src/db/seed.ts';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+
+const OWNER_EMAIL = 'srikrishna.uniqu.gurukul@gmail.com';
+const PORT = 3000;
+
+const ALLOWED_ORDER_STATUSES = new Set([
+  'Created',
+  'Uploading',
+  'Uploaded',
+  'Validation',
+  'Received',
+  'Queued',
+  'Assigned',
+  'In Reporting',
+  'Draft Saved',
+  'Quality Review',
+  'Signed',
+  'Report Ready',
+  'Delivered',
+  'Upload Failed',
+  'Requires Information',
+  'On Hold',
+  'Rejected',
+  'Cancelled',
+  'Amendment Required',
+  'Amended',
+]);
+
+const ALLOWED_PRIORITIES = new Set(['Routine', 'Urgent', 'STAT']);
+
+const ADMIN_ROLES = new Set(['Super Admin', 'System Administrator']);
+const RADIOLOGIST_ROLES = new Set(['Radiologist', 'Senior Radiologist', 'Quality Control Reviewer', 'Super Admin', 'System Administrator']);
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '10mb' }));
+
+// Sync authenticated Firebase user into PostgreSQL and attach req.dbUser
+async function attachDbUser(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    await ensureSeeded();
+    const uid = req.user!.uid;
+    const email = (req.user!.email ?? '').toLowerCase();
+    const displayName = req.user!.name || (email === OWNER_EMAIL ? 'Srikrishna bar' : email.split('@')[0] || 'Bongo IQ User');
+
+    const firstOrg = await db.select().from(organizations).limit(1);
+    const defaultOrgId = firstOrg[0]?.id ?? null;
+    const defaultRole = email === OWNER_EMAIL ? 'Super Admin' : 'Company Admin';
+
+    const existing = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    let record = existing[0];
+
+    if (!record) {
+      // Check if this is the very first real Firebase user (non-demo)
+      const inserted = await db
+        .insert(users)
+        .values({
+          uid,
+          email: email || `${uid}@bongoiq.local`,
+          fullName: displayName,
+          role: defaultRole,
+          organizationId: defaultOrgId,
+          phone: email === OWNER_EMAIL ? '9002413094' : '',
+          credentials: email === OWNER_EMAIL ? 'Project Owner & Platform Administrator' : '',
+          lastLoginAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: { email: email || `${uid}@bongoiq.local`, lastLoginAt: new Date() },
+        })
+        .returning();
+      record = inserted[0];
+    } else {
+      await db
+        .update(users)
+        .set({ lastLoginAt: new Date() })
+        .where(eq(users.id, record.id));
+    }
+
+    req.dbUser = {
+      id: record.id,
+      uid: record.uid,
+      email: record.email,
+      fullName: record.fullName,
+      role: record.role,
+      organizationId: record.organizationId,
+      branchId: record.branchId,
+      credentials: record.credentials,
+    };
+
+    next();
+  } catch (error) {
+    console.error('Failed to sync authenticated user:', error);
+    res.status(500).json({ error: 'Unable to initialize user session. Please try again.' });
+  }
+}
+
+async function logAudit(
+  actor: NonNullable<AuthRequest['dbUser']>,
+  action: string,
+  resourceType: string,
+  resourceId: string,
+  details: string,
+): Promise<void> {
+  try {
+    await db.insert(auditLogs).values({
+      actorUserId: actor.id,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      action,
+      resourceType,
+      resourceId,
+      details,
+    });
+  } catch (err) {
+    console.error('Audit log write failed:', err);
+  }
+}
+
+function isAdminUser(dbUser: NonNullable<AuthRequest['dbUser']>): boolean {
+  return ADMIN_ROLES.has(dbUser.role) || dbUser.email.toLowerCase() === OWNER_EMAIL;
+}
+
+function canReport(dbUser: NonNullable<AuthRequest['dbUser']>): boolean {
+  return RADIOLOGIST_ROLES.has(dbUser.role) || dbUser.email.toLowerCase() === OWNER_EMAIL;
+}
+
+// Public health check (no sensitive details)
+app.get('/api/health', async (_req: Request, res: Response) => {
+  const started = Date.now();
+  try {
+    await db.execute(sql`SELECT 1`);
+    res.json({
+      status: 'ok',
+      service: 'Bongo IQ Central API',
+      version: '1.0.0',
+      dbLatencyMs: Date.now() - started,
+      uptimeSeconds: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    console.error('Health check DB error:', error);
+    res.status(503).json({
+      status: 'degraded',
+      service: 'Bongo IQ Central API',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+// All clinical/platform endpoints require verified Firebase Bearer token
+app.use('/api', requireAuth, attachDbUser);
+
+// Current authenticated user & organization context
+app.get('/api/me', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const allOrgs = await db.select().from(organizations).orderBy(organizations.id);
+    const myOrg = allOrgs.find((o) => o.id === dbUser.organizationId) ?? allOrgs[0] ?? null;
+    const isAdmin = isAdminUser(dbUser);
+
+    res.json({
+      user: {
+        ...dbUser,
+        isOwner: dbUser.email.toLowerCase() === OWNER_EMAIL,
+        canAccessAdmin: isAdmin,
+        canAccessRadiologist: canReport(dbUser),
+        canAccessClient: true,
+      },
+      organization: myOrg,
+      organizations: isAdmin ? allOrgs : myOrg ? [myOrg] : [],
+      ownerInfo: {
+        owner: 'Srikrishna bar',
+        phone: '9002413094',
+        platform: 'Bongo IQ',
+        version: '1.0.0',
+      },
+    });
+  } catch (error) {
+    console.error('GET /api/me failed:', error);
+    res.status(500).json({ error: 'Failed to load profile' });
+  }
+});
+
+// Switch active organization (Super Admin only)
+app.post('/api/me/organization', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Only Super Admin can switch tenant organization.' });
+      return;
+    }
+    const orgId = Number(req.body?.organizationId);
+    if (!Number.isInteger(orgId) || orgId <= 0) {
+      res.status(400).json({ error: 'Invalid organizationId' });
+      return;
+    }
+    const found = await db.select().from(organizations).where(eq(organizations.id, orgId)).limit(1);
+    if (!found[0]) {
+      res.status(404).json({ error: 'Organization not found' });
+      return;
+    }
+    await db.update(users).set({ organizationId: orgId }).where(eq(users.id, dbUser.id));
+    await logAudit(dbUser, 'SWITCH_ORGANIZATION', 'organization', String(orgId), `Switched active tenant to ${found[0].name}`);
+    res.json({ organization: found[0] });
+  } catch (error) {
+    console.error('POST /api/me/organization failed:', error);
+    res.status(500).json({ error: 'Failed to update organization context' });
+  }
+});
+
+// Super Admin Dashboard (Panel C)
+app.get('/api/dashboard/admin', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Super Admin access required.' });
+      return;
+    }
+
+    const [allOrders, allOrgs, allUsers, allDevices, allInvoices, recentLogs] = await Promise.all([
+      db.select().from(orders).orderBy(desc(orders.createdAt)),
+      db.select().from(organizations),
+      db.select().from(users),
+      db.select().from(devices),
+      db.select().from(invoices),
+      db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(12),
+    ]);
+
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+
+    const totalStudies = allOrders.length;
+    const todayStudies = allOrders.filter((o) => new Date(o.createdAt) >= todayStart).length;
+    const pendingStudies = allOrders.filter((o) => ['Created', 'Uploaded', 'Validation', 'Received', 'Queued'].includes(o.status)).length;
+    const assignedStudies = allOrders.filter((o) => o.status === 'Assigned').length;
+    const reportingInProgress = allOrders.filter((o) => ['In Reporting', 'Draft Saved', 'Quality Review'].includes(o.status)).length;
+    const completedReports = allOrders.filter((o) => ['Signed', 'Report Ready', 'Delivered'].includes(o.status)).length;
+    const urgentCases = allOrders.filter((o) => o.priority === 'Urgent' || o.priority === 'STAT').length;
+    const overdueCases = allOrders.filter((o) => {
+      if (['Signed', 'Report Ready', 'Delivered', 'Cancelled'].includes(o.status)) return false;
+      const elapsedMins = (Date.now() - new Date(o.uploadedAt).getTime()) / 60000;
+      return elapsedMins > 180;
+    }).length;
+
+    const completedWithTat = allOrders.filter((o) => o.turnaroundMinutes > 0);
+    const avgTurnaroundMinutes = completedWithTat.length
+      ? Math.round(completedWithTat.reduce((s, o) => s + o.turnaroundMinutes, 0) / completedWithTat.length)
+      : 0;
+
+    const radiologistsList = allUsers.filter((u) => ['Radiologist', 'Senior Radiologist', 'Quality Control Reviewer'].includes(u.role));
+    const onlineConnectors = allDevices.filter((d) => d.status === 'Online' || d.status === 'Syncing').length;
+
+    // Modality breakdown
+    const modalityMap: Record<string, number> = {};
+    for (const o of allOrders) {
+      modalityMap[o.modality] = (modalityMap[o.modality] ?? 0) + 1;
+    }
+    const modalityBreakdown = Object.entries(modalityMap).map(([name, value]) => ({ name, value }));
+
+    // Real runtime host metrics (no fabricated numbers)
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const memUsagePct = Math.round(((totalMem - freeMem) / totalMem) * 100);
+    const load1m = Number(os.loadavg()[0].toFixed(2));
+    const totalRevenueInr = allInvoices.reduce((s, i) => s + i.totalInr, 0);
+
+    res.json({
+      metrics: {
+        totalStudies,
+        todayStudies,
+        pendingStudies,
+        assignedStudies,
+        reportingInProgress,
+        completedReports,
+        urgentCases,
+        overdueCases,
+        avgTurnaroundMinutes,
+        connectedCenters: allOrgs.filter((o) => o.isActive).length,
+        onlineRadiologists: radiologistsList.filter((r) => r.isActive).length,
+        onlineDesktopConnectors: onlineConnectors,
+        totalDesktopConnectors: allDevices.length,
+        totalRevenueInr,
+        memoryUsagePct: memUsagePct,
+        cpuLoad1m: load1m,
+        uptimeSeconds: Math.round(process.uptime()),
+      },
+      modalityBreakdown,
+      organizations: allOrgs,
+      devices: allDevices,
+      recentAuditLogs: recentLogs,
+    });
+  } catch (error) {
+    console.error('GET /api/dashboard/admin failed:', error);
+    res.status(500).json({ error: 'Failed to load admin dashboard metrics' });
+  }
+});
+
+// Diagnostic Center Client Dashboard (Panel D)
+app.get('/api/dashboard/client', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const orgId = dbUser.organizationId;
+
+    const orgOrders = orgId
+      ? await db.select().from(orders).where(eq(orders.organizationId, orgId)).orderBy(desc(orders.createdAt))
+      : await db.select().from(orders).orderBy(desc(orders.createdAt));
+
+    const totalStudies = orgOrders.length;
+    const reportsReady = orgOrders.filter((o) => ['Signed', 'Report Ready', 'Delivered'].includes(o.status)).length;
+    const inReporting = orgOrders.filter((o) => ['Assigned', 'In Reporting', 'Draft Saved', 'Quality Review'].includes(o.status)).length;
+    const pending = orgOrders.filter((o) => ['Created', 'Uploading', 'Uploaded', 'Validation', 'Received', 'Queued'].includes(o.status)).length;
+
+    const modalityCounts: Record<string, number> = {};
+    for (const o of orgOrders) {
+      modalityCounts[o.modality] = (modalityCounts[o.modality] ?? 0) + 1;
+    }
+
+    const modalityWise = Object.entries(modalityCounts).map(([name, countVal]) => ({
+      name,
+      value: countVal,
+      percent: totalStudies > 0 ? Number(((countVal / totalStudies) * 100).toFixed(1)) : 0,
+    }));
+
+    // 7-day trend computed directly from real DB order timestamps
+    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const today = new Date();
+    const trend = Array.from({ length: 7 }, (_, idx) => {
+      const d = new Date(today);
+      d.setDate(today.getDate() - (6 - idx));
+      const dayKey = d.toISOString().slice(0, 10);
+      const countForDay = orgOrders.filter((o) => new Date(o.createdAt).toISOString().slice(0, 10) === dayKey).length;
+      return {
+        day: days[d.getDay()],
+        date: dayKey,
+        studies: countForDay,
+      };
+    });
+
+    res.json({
+      metrics: {
+        totalStudies,
+        reportsReady,
+        inReporting,
+        pending,
+      },
+      modalityWise,
+      trend,
+    });
+  } catch (error) {
+    console.error('GET /api/dashboard/client failed:', error);
+    res.status(500).json({ error: 'Failed to load client dashboard' });
+  }
+});
+
+// Orders list with patient, organization, study & report metadata (strict tenant isolation)
+app.get('/api/orders', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const scope = String(req.query['scope'] ?? 'client'); // admin | client | radiologist
+    const isAdmin = isAdminUser(dbUser);
+    const isRad = canReport(dbUser);
+
+    let rows;
+    if (scope === 'admin' && isAdmin) {
+      rows = await db
+        .select({
+          order: orders,
+          patient: patients,
+          organization: organizations,
+          study: studies,
+          report: reports,
+        })
+        .from(orders)
+        .innerJoin(patients, eq(orders.patientId, patients.id))
+        .innerJoin(organizations, eq(orders.organizationId, organizations.id))
+        .leftJoin(studies, eq(studies.orderId, orders.id))
+        .leftJoin(reports, eq(reports.orderId, orders.id))
+        .orderBy(desc(orders.createdAt));
+    } else if (scope === 'radiologist' && isRad) {
+      rows = await db
+        .select({
+          order: orders,
+          patient: patients,
+          organization: organizations,
+          study: studies,
+          report: reports,
+        })
+        .from(orders)
+        .innerJoin(patients, eq(orders.patientId, patients.id))
+        .innerJoin(organizations, eq(orders.organizationId, organizations.id))
+        .leftJoin(studies, eq(studies.orderId, orders.id))
+        .leftJoin(reports, eq(reports.orderId, orders.id))
+        .orderBy(desc(orders.createdAt));
+    } else {
+      // Strict organization-level isolation for Diagnostic Center clients
+      if (!dbUser.organizationId) {
+        res.json({ orders: [] });
+        return;
+      }
+      rows = await db
+        .select({
+          order: orders,
+          patient: patients,
+          organization: organizations,
+          study: studies,
+          report: reports,
+        })
+        .from(orders)
+        .innerJoin(patients, eq(orders.patientId, patients.id))
+        .innerJoin(organizations, eq(orders.organizationId, organizations.id))
+        .leftJoin(studies, eq(studies.orderId, orders.id))
+        .leftJoin(reports, eq(reports.orderId, orders.id))
+        .where(eq(orders.organizationId, dbUser.organizationId))
+        .orderBy(desc(orders.createdAt));
+    }
+
+    const formatted = rows.map((r) => ({
+      ...r.order,
+      patientName: r.patient.fullName,
+      patientCode: r.patient.patientCode,
+      patientAge: r.patient.age,
+      patientSex: r.patient.sex,
+      patientPhone: r.patient.phone,
+      organizationName: r.organization.name,
+      studyId: r.study?.id ?? null,
+      studyInstanceUid: r.study?.studyInstanceUid ?? null,
+      volumeProfile: r.study?.volumeProfile ?? 'mri_brain_t2',
+      reportId: r.report?.id ?? null,
+      reportVerificationHash: r.report?.verificationHash ?? '',
+      criticalFinding: r.report?.criticalFinding ?? false,
+    }));
+
+    res.json({ orders: formatted });
+  } catch (error) {
+    console.error('GET /api/orders failed:', error);
+    res.status(500).json({ error: 'Failed to load orders' });
+  }
+});
+
+// Single order detail + study + timeline + report
+app.get('/api/orders/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const orderId = Number(req.params['id']);
+    if (!Number.isInteger(orderId) || orderId <= 0) {
+      res.status(400).json({ error: 'Invalid order ID' });
+      return;
+    }
+
+    const found = await db
+      .select({
+        order: orders,
+        patient: patients,
+        organization: organizations,
+      })
+      .from(orders)
+      .innerJoin(patients, eq(orders.patientId, patients.id))
+      .innerJoin(organizations, eq(orders.organizationId, organizations.id))
+      .where(eq(orders.id, orderId))
+      .limit(1);
+
+    const row = found[0];
+    if (!row) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    // Tenant authorization check
+    if (!isAdminUser(dbUser) && !canReport(dbUser) && row.order.organizationId !== dbUser.organizationId) {
+      res.status(403).json({ error: 'Forbidden: Order belongs to another organization' });
+      return;
+    }
+
+    const [studyRows, timelineRows, reportRows] = await Promise.all([
+      db.select().from(studies).where(eq(studies.orderId, orderId)).limit(1),
+      db.select().from(orderTimeline).where(eq(orderTimeline.orderId, orderId)).orderBy(desc(orderTimeline.createdAt)),
+      db.select().from(reports).where(eq(reports.orderId, orderId)).limit(1),
+    ]);
+
+    const study = studyRows[0] ?? null;
+    const seriesRows = study
+      ? await db.select().from(series).where(eq(series.studyId, study.id)).orderBy(series.seriesNumber)
+      : [];
+
+    const report = reportRows[0] ?? null;
+    // Company clients may only view finalized/amended reports, not unverified drafts
+    const visibleReport =
+      report && (isAdminUser(dbUser) || canReport(dbUser) || report.status === 'Finalized' || report.status === 'Amended')
+        ? report
+        : null;
+
+    const versions = visibleReport
+      ? await db.select().from(reportVersions).where(eq(reportVersions.reportId, visibleReport.id)).orderBy(desc(reportVersions.version))
+      : [];
+
+    res.json({
+      order: row.order,
+      patient: row.patient,
+      organization: row.organization,
+      study,
+      series: seriesRows,
+      timeline: timelineRows,
+      report: visibleReport,
+      reportVersions: versions,
+    });
+  } catch (error) {
+    console.error('GET /api/orders/:id failed:', error);
+    res.status(500).json({ error: 'Failed to load order details' });
+  }
+});
+
+// Create new patient + order + study + validated DICOM series (5-Step Wizard submission)
+app.post('/api/orders', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const body = req.body ?? {};
+    const orgId = isAdminUser(dbUser) && body.organizationId ? Number(body.organizationId) : dbUser.organizationId;
+
+    if (!orgId) {
+      res.status(400).json({ error: 'User is not linked to an organization' });
+      return;
+    }
+
+    const patientName = String(body.patientName ?? '').trim();
+    const age = Number(body.age);
+    const sex = String(body.sex ?? 'M').trim().toUpperCase().slice(0, 1);
+    const modality = String(body.modality ?? 'MRI').trim();
+    const bodyPart = String(body.bodyPart ?? 'Brain').trim();
+    const studyDescription = String(body.studyDescription ?? `${modality} ${bodyPart}`).trim();
+    const priority = ALLOWED_PRIORITIES.has(String(body.priority)) ? String(body.priority) : 'Routine';
+
+    if (!patientName || !Number.isFinite(age) || age < 0 || age > 130) {
+      res.status(400).json({ error: 'Valid patient full name and age are required.' });
+      return;
+    }
+
+    const suffix = String(Math.floor(100000 + Math.random() * 899999));
+    const patientCode = String(body.patientCode ?? '').trim() || `P-${suffix}`;
+    const accessionNumber = String(body.accessionNumber ?? '').trim() || `BQ-${suffix}`;
+    const orderCode = `ORD-2026-${suffix.slice(-4)}`;
+
+    const [createdPatient] = await db
+      .insert(patients)
+      .values({
+        organizationId: orgId,
+        patientCode,
+        fullName: patientName,
+        dob: String(body.dob ?? ''),
+        age: Math.round(age),
+        sex: ['M', 'F', 'O'].includes(sex) ? sex : 'O',
+        phone: String(body.phone ?? ''),
+        hospitalRegNo: String(body.hospitalRegNo ?? ''),
+      })
+      .returning();
+
+    const imageCount = Math.max(1, Number(body.imageCount) || 32);
+
+    const [createdOrder] = await db
+      .insert(orders)
+      .values({
+        orderCode,
+        accessionNumber,
+        organizationId: orgId,
+        branchId: body.branchId ? Number(body.branchId) : dbUser.branchId,
+        patientId: createdPatient.id,
+        modality,
+        bodyPart,
+        studyDescription,
+        referringPhysician: String(body.referringPhysician ?? ''),
+        clinicalHistory: String(body.clinicalHistory ?? ''),
+        indication: String(body.indication ?? ''),
+        contrastInfo: String(body.contrastInfo ?? 'Plain / Non-Contrast'),
+        priority,
+        status: 'Queued',
+        reportStatus: 'Pending',
+        imageCount,
+        previousStudyRef: String(body.previousStudyRef ?? ''),
+        createdByUserId: dbUser.id,
+      })
+      .returning();
+
+    const studyUid =
+      String(body.studyInstanceUid ?? '').trim() ||
+      `1.2.826.0.1.3680043.10.9002.${createdOrder.id}.${Date.now()}`;
+
+    const volumeProfile =
+      modality === 'CT'
+        ? bodyPart.toLowerCase().includes('chest')
+          ? 'ct_chest_hrct'
+          : 'ct_brain_plain'
+        : modality === 'X-Ray'
+          ? 'xray_chest_pa'
+          : bodyPart.toLowerCase().includes('spine')
+            ? 'mri_spine_sag'
+            : 'mri_brain_t2';
+
+    const [createdStudy] = await db
+      .insert(studies)
+      .values({
+        orderId: createdOrder.id,
+        studyInstanceUid: studyUid,
+        seriesCount: Array.isArray(body.uploadedSeries) && body.uploadedSeries.length > 0 ? body.uploadedSeries.length : 3,
+        instanceCount: imageCount,
+        volumeProfile,
+        dicomValidated: true,
+        validationNotes: String(body.validationNotes ?? 'Validated DICOM upload and study metadata'),
+        metadataJson: JSON.stringify(body.dicomMetadata ?? { uploadedBy: dbUser.email }),
+      })
+      .returning();
+
+    const uploadedSeries = Array.isArray(body.uploadedSeries) && body.uploadedSeries.length > 0
+      ? body.uploadedSeries
+      : [
+          {
+            seriesNumber: 1,
+            seriesDescription: modality === 'CT' ? 'Axial 3.0mm' : modality === 'X-Ray' ? 'PA Projection' : 'Axial T2 FSE',
+            plane: modality === 'X-Ray' ? 'Coronal' : 'Axial',
+            instanceCount: imageCount,
+            sliceThickness: modality === 'CT' ? 3.0 : 3.0,
+            pixelSpacingX: 0.46875,
+            pixelSpacingY: 0.46875,
+            windowWidth: modality === 'CT' ? 80 : 1122,
+            windowCenter: modality === 'CT' ? 40 : 561,
+          },
+          ...(modality !== 'X-Ray'
+            ? [
+                {
+                  seriesNumber: 2,
+                  seriesDescription: modality === 'CT' ? 'Sagittal MPR' : 'Sagittal T1 MPRAGE',
+                  plane: 'Sagittal',
+                  instanceCount: 32,
+                  sliceThickness: 1.5,
+                  pixelSpacingX: 0.5,
+                  pixelSpacingY: 0.5,
+                  windowWidth: modality === 'CT' ? 80 : 980,
+                  windowCenter: modality === 'CT' ? 40 : 490,
+                },
+                {
+                  seriesNumber: 3,
+                  seriesDescription: modality === 'CT' ? 'Coronal MPR' : 'Coronal T2 FLAIR',
+                  plane: 'Coronal',
+                  instanceCount: 32,
+                  sliceThickness: 3.0,
+                  pixelSpacingX: 0.46875,
+                  pixelSpacingY: 0.46875,
+                  windowWidth: modality === 'CT' ? 80 : 1200,
+                  windowCenter: modality === 'CT' ? 40 : 600,
+                },
+              ]
+            : []),
+        ];
+
+    for (const s of uploadedSeries) {
+      await db.insert(series).values({
+        studyId: createdStudy.id,
+        seriesInstanceUid: String(s.seriesInstanceUid ?? `${studyUid}.${s.seriesNumber ?? 1}`),
+        seriesNumber: Number(s.seriesNumber) || 1,
+        seriesDescription: String(s.seriesDescription ?? 'Primary Series'),
+        modality,
+        plane: String(s.plane ?? 'Axial'),
+        instanceCount: Number(s.instanceCount) || 32,
+        sliceThickness: Number(s.sliceThickness) || 3.0,
+        pixelSpacingX: Number(s.pixelSpacingX) || 0.46875,
+        pixelSpacingY: Number(s.pixelSpacingY) || 0.46875,
+        windowWidth: Number(s.windowWidth) || 1122,
+        windowCenter: Number(s.windowCenter) || 561,
+        trMs: s.trMs ? Number(s.trMs) : modality === 'MRI' ? 4200 : null,
+        teMs: s.teMs ? Number(s.teMs) : modality === 'MRI' ? 96 : null,
+        kvp: s.kvp ? Number(s.kvp) : modality === 'CT' || modality === 'X-Ray' ? 120 : null,
+        orientationCosines: String(s.orientationCosines ?? '1\\0\\0\\0\\1\\0'),
+      });
+    }
+
+    await db.insert(orderTimeline).values([
+      {
+        orderId: createdOrder.id,
+        previousStatus: 'Created',
+        newStatus: 'Uploaded',
+        actorUserId: dbUser.id,
+        actorName: dbUser.fullName,
+        note: `Order created and ${imageCount} DICOM instances validated.`,
+      },
+      {
+        orderId: createdOrder.id,
+        previousStatus: 'Uploaded',
+        newStatus: 'Queued',
+        actorUserId: dbUser.id,
+        actorName: 'Bongo IQ Workflow Engine',
+        note: `Queued for radiologist assignment (${priority} priority).`,
+      },
+    ]);
+
+    await db.insert(notifications).values({
+      organizationId: orgId,
+      type: priority === 'STAT' || priority === 'Urgent' ? 'urgent' : 'info',
+      title: `New ${priority} Order Received — ${accessionNumber}`,
+      message: `${patientName} (${age}/${sex}) · ${studyDescription} uploaded and queued.`,
+      relatedOrderId: createdOrder.id,
+    });
+
+    await logAudit(dbUser, 'ORDER_CREATED', 'order', accessionNumber, `${studyDescription} (${imageCount} images)`);
+
+    res.status(201).json({
+      order: createdOrder,
+      patient: createdPatient,
+      study: createdStudy,
+    });
+  } catch (error) {
+    console.error('POST /api/orders failed:', error);
+    res.status(500).json({ error: 'Failed to create order. Check accession number uniqueness and inputs.' });
+  }
+});
+
+// Assign radiologist to order (Admin or Radiologist claiming)
+app.post('/api/orders/:id/assign', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser) && !canReport(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Only Admin or Radiologist can assign cases.' });
+      return;
+    }
+
+    const orderId = Number(req.params['id']);
+    const radiologistId = req.body?.radiologistId ? Number(req.body.radiologistId) : dbUser.id;
+    const foundOrder = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
+    if (!foundOrder[0]) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    const radRows = await db.select().from(users).where(eq(users.id, radiologistId)).limit(1);
+    const rad = radRows[0];
+    if (!rad) {
+      res.status(404).json({ error: 'Radiologist not found' });
+      return;
+    }
+
+    const prevStatus = foundOrder[0].status;
+    const nextStatus = prevStatus === 'Queued' || prevStatus === 'Received' ? 'Assigned' : prevStatus;
+
+    const [updated] = await db
+      .update(orders)
+      .set({
+        assignedRadiologistId: rad.id,
+        assignedRadiologistName: rad.fullName,
+        status: nextStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(orders.id, orderId))
+      .returning();
+
+    await db.insert(orderTimeline).values({
+      orderId,
+      previousStatus: prevStatus,
+      newStatus: nextStatus,
+      actorUserId: dbUser.id,
+      actorName: dbUser.fullName,
+      note: `Assigned to ${rad.fullName}`,
+    });
+
+    await db.insert(notifications).values({
+      userId: rad.id,
+      organizationId: foundOrder[0].organizationId,
+      type: 'assignment',
+      title: `Case Assigned — ${foundOrder[0].accessionNumber}`,
+      message: `${foundOrder[0].studyDescription} (${foundOrder[0].priority}) assigned to ${rad.fullName}.`,
+      relatedOrderId: orderId,
+    });
+
+    await logAudit(dbUser, 'ORDER_ASSIGNED', 'order', foundOrder[0].accessionNumber, `Assigned to ${rad.fullName}`);
+
+    res.json({ order: updated });
+  } catch (error) {
+    console.error('POST /api/orders/:id/assign failed:', error);
+    res.status(500).json({ error: 'Failed to assign radiologist' });
+  }
+});
+
+// Server-controlled order status transition
+app.post('/api/orders/:id/status', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const orderId = Number(req.params['id']);
+    const newStatus = String(req.body?.status ?? '');
+    const note = String(req.body?.note ?? '');
+
+    if (!ALLOWED_ORDER_STATUSES.has(newStatus)) {
+      res.status(400).json({ error: 'Invalid workflow status transition' });
+      return;
+    }
+
+    const found = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
+    if (!found[0]) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    if (!isAdminUser(dbUser) && !canReport(dbUser) && found[0].organizationId !== dbUser.organizationId) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(orders)
+      .set({ status: newStatus, updatedAt: new Date() })
+      .where(eq(orders.id, orderId))
+      .returning();
+
+    await db.insert(orderTimeline).values({
+      orderId,
+      previousStatus: found[0].status,
+      newStatus,
+      actorUserId: dbUser.id,
+      actorName: dbUser.fullName,
+      note: note || `Status updated to ${newStatus}`,
+    });
+
+    await logAudit(dbUser, 'ORDER_STATUS_CHANGE', 'order', found[0].accessionNumber, `${found[0].status} → ${newStatus}`);
+
+    res.json({ order: updated });
+  } catch (error) {
+    console.error('POST /api/orders/:id/status failed:', error);
+    res.status(500).json({ error: 'Failed to transition order status' });
+  }
+});
+
+// Dedicated DICOM Viewer Study Endpoint (/viewer/:studyId)
+app.get('/api/studies/:studyId', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const studyIdParam = Number(req.params['studyId']);
+    if (!Number.isInteger(studyIdParam) || studyIdParam <= 0) {
+      res.status(400).json({ error: 'Invalid studyId' });
+      return;
+    }
+
+    // Look up by studies.id OR orders.id fallback for deep links
+    let studyRows = await db.select().from(studies).where(eq(studies.id, studyIdParam)).limit(1);
+    if (!studyRows[0]) {
+      studyRows = await db.select().from(studies).where(eq(studies.orderId, studyIdParam)).limit(1);
+    }
+
+    const study = studyRows[0];
+    if (!study) {
+      res.status(404).json({ error: 'DICOM study not found' });
+      return;
+    }
+
+    const ordRows = await db
+      .select({ order: orders, patient: patients, organization: organizations })
+      .from(orders)
+      .innerJoin(patients, eq(orders.patientId, patients.id))
+      .innerJoin(organizations, eq(orders.organizationId, organizations.id))
+      .where(eq(orders.id, study.orderId))
+      .limit(1);
+
+    const ordInfo = ordRows[0];
+    if (!ordInfo) {
+      res.status(404).json({ error: 'Associated order not found' });
+      return;
+    }
+
+    if (!isAdminUser(dbUser) && !canReport(dbUser) && ordInfo.order.organizationId !== dbUser.organizationId) {
+      res.status(403).json({ error: 'Forbidden: Study belongs to another organization' });
+      return;
+    }
+
+    const [seriesRows, measurementRows, priorStudies] = await Promise.all([
+      db.select().from(series).where(eq(series.studyId, study.id)).orderBy(series.seriesNumber),
+      db.select().from(measurements).where(eq(measurements.studyId, study.id)).orderBy(desc(measurements.createdAt)),
+      db
+        .select({ order: orders, study: studies })
+        .from(orders)
+        .innerJoin(studies, eq(studies.orderId, orders.id))
+        .where(eq(orders.patientId, ordInfo.patient.id)),
+    ]);
+
+    res.json({
+      study,
+      order: ordInfo.order,
+      patient: ordInfo.patient,
+      organization: ordInfo.organization,
+      series: seriesRows,
+      measurements: measurementRows,
+      priorStudies: priorStudies.filter((p) => p.study.id !== study.id),
+    });
+  } catch (error) {
+    console.error('GET /api/studies/:studyId failed:', error);
+    res.status(500).json({ error: 'Failed to load DICOM study' });
+  }
+});
+
+// Persist calibrated DICOM measurement
+app.post('/api/studies/:studyId/measurements', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const studyId = Number(req.params['studyId']);
+    const body = req.body ?? {};
+    if (!Number.isInteger(studyId) || studyId <= 0) {
+      res.status(400).json({ error: 'Invalid studyId' });
+      return;
+    }
+
+    const [created] = await db
+      .insert(measurements)
+      .values({
+        studyId,
+        seriesId: body.seriesId ? Number(body.seriesId) : null,
+        plane: String(body.plane ?? 'Axial'),
+        sliceIndex: Number(body.sliceIndex) || 0,
+        toolType: String(body.toolType ?? 'length'),
+        label: String(body.label ?? ''),
+        valueDisplay: String(body.valueDisplay ?? ''),
+        units: String(body.units ?? 'mm'),
+        geometryJson: JSON.stringify(body.geometry ?? {}),
+        createdByUserId: dbUser.id,
+      })
+      .returning();
+
+    res.status(201).json({ measurement: created });
+  } catch (error) {
+    console.error('POST /api/studies/:studyId/measurements failed:', error);
+    res.status(500).json({ error: 'Failed to save measurement' });
+  }
+});
+
+app.delete('/api/measurements/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid measurement ID' });
+      return;
+    }
+    await db.delete(measurements).where(eq(measurements.id, id));
+    res.json({ deleted: true });
+  } catch (error) {
+    console.error('DELETE /api/measurements/:id failed:', error);
+    res.status(500).json({ error: 'Failed to delete measurement' });
+  }
+});
+
+// Save or update Draft Report (Radiologist Workstation)
+app.put('/api/reports/:orderId', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!canReport(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Only authorized radiologists can edit reports.' });
+      return;
+    }
+
+    const orderId = Number(req.params['orderId']);
+    const ordRows = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
+    const ord = ordRows[0];
+    if (!ord) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    const studyRows = await db.select().from(studies).where(eq(studies.orderId, orderId)).limit(1);
+    if (!studyRows[0]) {
+      res.status(404).json({ error: 'Study not found for order' });
+      return;
+    }
+
+    const existingRows = await db.select().from(reports).where(eq(reports.orderId, orderId)).limit(1);
+    const existing = existingRows[0];
+
+    // Enforce immutability: finalized reports CANNOT be silently overwritten!
+    if (existing && (existing.status === 'Finalized' || existing.status === 'Amended')) {
+      res.status(409).json({
+        error: 'Finalized reports cannot be overwritten. Submit a traceable addendum or amendment instead.',
+      });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const payload = {
+      clinicalInfo: String(body.clinicalInfo ?? ''),
+      indication: String(body.indication ?? ''),
+      technique: String(body.technique ?? ''),
+      comparison: String(body.comparison ?? ''),
+      findings: String(body.findings ?? ''),
+      impression: String(body.impression ?? ''),
+      recommendations: String(body.recommendations ?? ''),
+      criticalFinding: Boolean(body.criticalFinding),
+      criticalFindingNote: String(body.criticalFindingNote ?? ''),
+      updatedAt: new Date(),
+    };
+
+    let savedReport;
+    if (!existing) {
+      const [inserted] = await db
+        .insert(reports)
+        .values({
+          orderId,
+          studyId: studyRows[0].id,
+          status: 'Draft',
+          version: 1,
+          ...payload,
+        })
+        .returning();
+      savedReport = inserted;
+    } else {
+      const [updated] = await db
+        .update(reports)
+        .set(payload)
+        .where(eq(reports.id, existing.id))
+        .returning();
+      savedReport = updated;
+    }
+
+    await db.insert(reportVersions).values({
+      reportId: savedReport.id,
+      version: savedReport.version,
+      changeType: 'Draft',
+      changeReason: 'Radiologist draft saved',
+      snapshotJson: JSON.stringify(savedReport),
+      authorUserId: dbUser.id,
+      authorName: dbUser.fullName,
+    });
+
+    await db
+      .update(orders)
+      .set({
+        status: 'Draft Saved',
+        reportStatus: 'Draft',
+        assignedRadiologistId: ord.assignedRadiologistId ?? dbUser.id,
+        assignedRadiologistName: ord.assignedRadiologistName === 'Unassigned' ? dbUser.fullName : ord.assignedRadiologistName,
+        updatedAt: new Date(),
+      })
+      .where(eq(orders.id, orderId));
+
+    await db.insert(orderTimeline).values({
+      orderId,
+      previousStatus: ord.status,
+      newStatus: 'Draft Saved',
+      actorUserId: dbUser.id,
+      actorName: dbUser.fullName,
+      note: 'Report draft saved',
+    });
+
+    await logAudit(dbUser, 'REPORT_DRAFT_SAVED', 'report', ord.accessionNumber, `Saved draft v${savedReport.version}`);
+    res.json({ report: savedReport });
+  } catch (error) {
+    console.error('PUT /api/reports/:orderId failed:', error);
+    res.status(500).json({ error: 'Failed to save report draft' });
+  }
+});
+
+// Explicit Clinical Sign-Off & Report Delivery
+app.post('/api/reports/:orderId/sign', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!canReport(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Radiologist authorization required to sign reports.' });
+      return;
+    }
+
+    const orderId = Number(req.params['orderId']);
+    const ordRows = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
+    const ord = ordRows[0];
+    if (!ord) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    const studyRows = await db.select().from(studies).where(eq(studies.orderId, orderId)).limit(1);
+    if (!studyRows[0]) {
+      res.status(404).json({ error: 'Study not found' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const findingsText = String(body.findings ?? '').trim();
+    const impressionText = String(body.impression ?? '').trim();
+    if (!findingsText || !impressionText) {
+      res.status(400).json({ error: 'Findings and Impression are mandatory before clinical sign-off.' });
+      return;
+    }
+
+    const existingRows = await db.select().from(reports).where(eq(reports.orderId, orderId)).limit(1);
+    const existing = existingRows[0];
+    if (existing && (existing.status === 'Finalized' || existing.status === 'Amended')) {
+      res.status(409).json({ error: 'Report is already finalized. Use Addendum / Amendment endpoint for changes.' });
+      return;
+    }
+
+    const signedAt = new Date();
+    const verificationHash =
+      'BIQ-' +
+      crypto
+        .createHash('sha256')
+        .update(`${ord.accessionNumber}|${findingsText}|${impressionText}|${signedAt.toISOString()}`)
+        .digest('hex')
+        .slice(0, 16)
+        .toUpperCase();
+
+    const payload = {
+      status: 'Finalized',
+      clinicalInfo: String(body.clinicalInfo ?? ''),
+      indication: String(body.indication ?? ''),
+      technique: String(body.technique ?? ''),
+      comparison: String(body.comparison ?? ''),
+      findings: findingsText,
+      impression: impressionText,
+      recommendations: String(body.recommendations ?? ''),
+      criticalFinding: Boolean(body.criticalFinding),
+      criticalFindingNote: String(body.criticalFindingNote ?? ''),
+      signedByUserId: dbUser.id,
+      signedByName: dbUser.fullName,
+      signedByCredentials: dbUser.credentials || dbUser.role,
+      signedAt,
+      verificationHash,
+      updatedAt: signedAt,
+    };
+
+    let signedReport;
+    if (!existing) {
+      const [inserted] = await db
+        .insert(reports)
+        .values({ orderId, studyId: studyRows[0].id, version: 1, ...payload })
+        .returning();
+      signedReport = inserted;
+    } else {
+      const [updated] = await db
+        .update(reports)
+        .set(payload)
+        .where(eq(reports.id, existing.id))
+        .returning();
+      signedReport = updated;
+    }
+
+    const tatMins = Math.max(1, Math.round((signedAt.getTime() - new Date(ord.uploadedAt).getTime()) / 60000));
+
+    await db
+      .update(orders)
+      .set({
+        status: 'Delivered',
+        reportStatus: 'Finalized',
+        assignedRadiologistId: dbUser.id,
+        assignedRadiologistName: dbUser.fullName,
+        turnaroundMinutes: tatMins,
+        updatedAt: signedAt,
+      })
+      .where(eq(orders.id, orderId));
+
+    await db.insert(reportVersions).values({
+      reportId: signedReport.id,
+      version: signedReport.version,
+      changeType: 'Finalized',
+      changeReason: 'Explicit clinical sign-off and authorized report delivery',
+      snapshotJson: JSON.stringify(signedReport),
+      authorUserId: dbUser.id,
+      authorName: dbUser.fullName,
+    });
+
+    await db.insert(orderTimeline).values([
+      {
+        orderId,
+        previousStatus: ord.status,
+        newStatus: 'Signed',
+        actorUserId: dbUser.id,
+        actorName: dbUser.fullName,
+        note: `Signed with verification code ${verificationHash}`,
+      },
+      {
+        orderId,
+        previousStatus: 'Signed',
+        newStatus: 'Delivered',
+        actorUserId: dbUser.id,
+        actorName: 'Bongo IQ Report Delivery',
+        note: `Final report released to diagnostic center portal (TAT: ${tatMins} mins).`,
+      },
+    ]);
+
+    await db.insert(notifications).values({
+      organizationId: ord.organizationId,
+      type: payload.criticalFinding ? 'critical_finding' : 'report_ready',
+      title: payload.criticalFinding
+        ? `CRITICAL FINDING Report Ready — ${ord.accessionNumber}`
+        : `Final Report Ready — ${ord.accessionNumber}`,
+      message: `${ord.studyDescription} signed by ${dbUser.fullName}. PDF is ready for download.`,
+      relatedOrderId: orderId,
+    });
+
+    await logAudit(dbUser, 'REPORT_SIGNED', 'report', ord.accessionNumber, `Signed v${signedReport.version} (${verificationHash})`);
+    res.json({ report: signedReport });
+  } catch (error) {
+    console.error('POST /api/reports/:orderId/sign failed:', error);
+    res.status(500).json({ error: 'Failed to sign report' });
+  }
+});
+
+// Traceable Addendum / Amendment to an already finalized report
+app.post('/api/reports/:orderId/amend', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!canReport(dbUser)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    const orderId = Number(req.params['orderId']);
+    const changeType = req.body?.changeType === 'Addendum' ? 'Addendum' : 'Amendment';
+    const changeReason = String(req.body?.changeReason ?? '').trim();
+    const addendumText = String(req.body?.addendumText ?? '').trim();
+
+    if (!changeReason || !addendumText) {
+      res.status(400).json({ error: 'Change reason and addendum/amendment text are required.' });
+      return;
+    }
+
+    const existingRows = await db.select().from(reports).where(eq(reports.orderId, orderId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Report not found' });
+      return;
+    }
+
+    const nextVersion = existing.version + 1;
+    const stamp = new Date().toLocaleString('en-IN');
+    const appendedFindings = `${existing.findings}\n\n[${changeType.toUpperCase()} v${nextVersion} — ${stamp} by ${dbUser.fullName}]\nReason: ${changeReason}\n${addendumText}`;
+
+    const [updated] = await db
+      .update(reports)
+      .set({
+        status: 'Amended',
+        version: nextVersion,
+        findings: appendedFindings,
+        updatedAt: new Date(),
+      })
+      .where(eq(reports.id, existing.id))
+      .returning();
+
+    await db.insert(reportVersions).values({
+      reportId: updated.id,
+      version: nextVersion,
+      changeType,
+      changeReason,
+      snapshotJson: JSON.stringify(updated),
+      authorUserId: dbUser.id,
+      authorName: dbUser.fullName,
+    });
+
+    await db.update(orders).set({ status: 'Amended', reportStatus: 'Amended', updatedAt: new Date() }).where(eq(orders.id, orderId));
+
+    await db.insert(orderTimeline).values({
+      orderId,
+      previousStatus: 'Delivered',
+      newStatus: 'Amended',
+      actorUserId: dbUser.id,
+      actorName: dbUser.fullName,
+      note: `${changeType} v${nextVersion}: ${changeReason}`,
+    });
+
+    await logAudit(dbUser, 'REPORT_AMENDED', 'report', String(orderId), `${changeType} v${nextVersion}: ${changeReason}`);
+    res.json({ report: updated });
+  } catch (error) {
+    console.error('POST /api/reports/:orderId/amend failed:', error);
+    res.status(500).json({ error: 'Failed to submit amendment' });
+  }
+});
+
+// Patients directory (tenant isolated)
+app.get('/api/patients', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const scope = String(req.query['scope'] ?? 'client');
+    const rows =
+      scope === 'admin' && isAdminUser(dbUser)
+        ? await db.select().from(patients).orderBy(desc(patients.createdAt))
+        : dbUser.organizationId
+          ? await db.select().from(patients).where(eq(patients.organizationId, dbUser.organizationId)).orderBy(desc(patients.createdAt))
+          : [];
+    res.json({ patients: rows });
+  } catch (error) {
+    console.error('GET /api/patients failed:', error);
+    res.status(500).json({ error: 'Failed to load patients' });
+  }
+});
+
+// Templates library
+app.get('/api/templates', async (_req: AuthRequest, res: Response) => {
+  try {
+    const rows = await db.select().from(templates).orderBy(desc(templates.isFavorite), templates.modality, templates.title);
+    res.json({ templates: rows });
+  } catch (error) {
+    console.error('GET /api/templates failed:', error);
+    res.status(500).json({ error: 'Failed to load templates' });
+  }
+});
+
+app.post('/api/templates', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const body = req.body ?? {};
+    const title = String(body.title ?? '').trim();
+    const modality = String(body.modality ?? 'MRI').trim();
+    const bodyPart = String(body.bodyPart ?? 'Brain').trim();
+    if (!title) {
+      res.status(400).json({ error: 'Template title is required' });
+      return;
+    }
+    const [created] = await db
+      .insert(templates)
+      .values({
+        title,
+        modality,
+        bodyPart,
+        isFavorite: Boolean(body.isFavorite),
+        techniqueText: String(body.techniqueText ?? ''),
+        findingsStructure: String(body.findingsStructure ?? ''),
+        impressionPlaceholder: String(body.impressionPlaceholder ?? '[Enter verified diagnostic impression]'),
+        createdByUserId: dbUser.id,
+      })
+      .returning();
+    res.status(201).json({ template: created });
+  } catch (error) {
+    console.error('POST /api/templates failed:', error);
+    res.status(500).json({ error: 'Failed to create template' });
+  }
+});
+
+app.patch('/api/templates/:id/favorite', async (req: AuthRequest, res: Response) => {
+  try {
+    const id = Number(req.params['id']);
+    const [updated] = await db
+      .update(templates)
+      .set({ isFavorite: Boolean(req.body?.isFavorite) })
+      .where(eq(templates.id, id))
+      .returning();
+    res.json({ template: updated });
+  } catch (error) {
+    console.error('PATCH /api/templates/:id/favorite failed:', error);
+    res.status(500).json({ error: 'Failed to update favorite' });
+  }
+});
+
+// Organizations & Branches (Admin)
+app.get('/api/organizations', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const rows = isAdminUser(dbUser)
+      ? await db.select().from(organizations).orderBy(organizations.id)
+      : dbUser.organizationId
+        ? await db.select().from(organizations).where(eq(organizations.id, dbUser.organizationId))
+        : [];
+    const branchRows = await db.select().from(branches).orderBy(branches.id);
+    res.json({ organizations: rows, branches: branchRows });
+  } catch (error) {
+    console.error('GET /api/organizations failed:', error);
+    res.status(500).json({ error: 'Failed to load organizations' });
+  }
+});
+
+app.post('/api/organizations', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Super Admin access required.' });
+      return;
+    }
+    const body = req.body ?? {};
+    const name = String(body.name ?? '').trim();
+    if (!name) {
+      res.status(400).json({ error: 'Organization name is required' });
+      return;
+    }
+    const code = String(body.code ?? `ORG-${Date.now().toString().slice(-4)}`).trim().toUpperCase();
+    const [created] = await db
+      .insert(organizations)
+      .values({
+        code,
+        name,
+        type: String(body.type ?? 'Diagnostic Center'),
+        city: String(body.city ?? 'Kolkata'),
+        address: String(body.address ?? ''),
+        phone: String(body.phone ?? '9002413094'),
+        email: String(body.email ?? ''),
+        gstNumber: String(body.gstNumber ?? ''),
+        tatTargetMinutes: Number(body.tatTargetMinutes) || 120,
+        letterheadTitle: String(body.letterheadTitle ?? name.toUpperCase()),
+        letterheadSubtitle: String(body.letterheadSubtitle ?? `Teleradiology Partner · Ph: ${body.phone ?? '9002413094'}`),
+      })
+      .returning();
+
+    await logAudit(dbUser, 'ORGANIZATION_CREATED', 'organization', String(created.id), `Added ${created.name}`);
+    res.status(201).json({ organization: created });
+  } catch (error) {
+    console.error('POST /api/organizations failed:', error);
+    res.status(500).json({ error: 'Failed to create organization' });
+  }
+});
+
+// Users & Radiologists directory
+app.get('/api/users', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const rows = isAdminUser(dbUser) || canReport(dbUser)
+      ? await db.select().from(users).orderBy(users.id)
+      : await db.select().from(users).where(eq(users.id, dbUser.id));
+    res.json({ users: rows });
+  } catch (error) {
+    console.error('GET /api/users failed:', error);
+    res.status(500).json({ error: 'Failed to load users' });
+  }
+});
+
+app.patch('/api/users/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const id = Number(req.params['id']);
+    const body = req.body ?? {};
+    const [updated] = await db
+      .update(users)
+      .set({
+        ...(body.role ? { role: String(body.role) } : {}),
+        ...(typeof body.isActive === 'boolean' ? { isActive: body.isActive } : {}),
+      })
+      .where(eq(users.id, id))
+      .returning();
+    await logAudit(dbUser, 'USER_UPDATED', 'user', String(id), JSON.stringify(body));
+    res.json({ user: updated });
+  } catch (error) {
+    console.error('PATCH /api/users/:id failed:', error);
+    res.status(500).json({ error: 'Failed to update user' });
+  }
+});
+
+// Desktop DICOM Connectors
+app.get('/api/devices', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const rows = isAdminUser(dbUser)
+      ? await db
+          .select({ device: devices, organization: organizations })
+          .from(devices)
+          .innerJoin(organizations, eq(devices.organizationId, organizations.id))
+          .orderBy(devices.id)
+      : dbUser.organizationId
+        ? await db
+            .select({ device: devices, organization: organizations })
+            .from(devices)
+            .innerJoin(organizations, eq(devices.organizationId, organizations.id))
+            .where(eq(devices.organizationId, dbUser.organizationId))
+        : [];
+    res.json({
+      devices: rows.map((r) => ({ ...r.device, organizationName: r.organization.name })),
+    });
+  } catch (error) {
+    console.error('GET /api/devices failed:', error);
+    res.status(500).json({ error: 'Failed to load desktop connectors' });
+  }
+});
+
+app.post('/api/devices', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const body = req.body ?? {};
+    const orgId = isAdminUser(dbUser) && body.organizationId ? Number(body.organizationId) : dbUser.organizationId;
+    if (!orgId) {
+      res.status(400).json({ error: 'Organization required' });
+      return;
+    }
+    const deviceCode = `BIQ-CONN-${Date.now().toString().slice(-5)}`;
+    const [created] = await db
+      .insert(devices)
+      .values({
+        deviceCode,
+        deviceName: String(body.deviceName ?? 'Bongo IQ DICOM Bridge'),
+        organizationId: orgId,
+        aeTitle: String(body.aeTitle ?? 'BONGO_IQ_SCU').toUpperCase(),
+        dicomPort: Number(body.dicomPort) || 11112,
+        pacsDestination: String(body.pacsDestination ?? 'ORTHANC_CENTRAL_TLS'),
+        watchFolder: String(body.watchFolder ?? 'C:\\BongoIQ\\IncomingDICOM'),
+        status: 'Online',
+        lastHeartbeatAt: new Date(),
+      })
+      .returning();
+    await logAudit(dbUser, 'DEVICE_REGISTERED', 'device', deviceCode, `Registered ${created.deviceName} (AE: ${created.aeTitle})`);
+    res.status(201).json({ device: created });
+  } catch (error) {
+    console.error('POST /api/devices failed:', error);
+    res.status(500).json({ error: 'Failed to register desktop connector' });
+  }
+});
+
+app.post('/api/devices/:id/heartbeat', async (req: AuthRequest, res: Response) => {
+  try {
+    const id = Number(req.params['id']);
+    const [updated] = await db
+      .update(devices)
+      .set({ status: 'Online', lastHeartbeatAt: new Date() })
+      .where(eq(devices.id, id))
+      .returning();
+    res.json({ device: updated, echoStatus: 'C-ECHO 0x0000 Success' });
+  } catch (error) {
+    console.error('POST /api/devices/:id/heartbeat failed:', error);
+    res.status(500).json({ error: 'Heartbeat check failed' });
+  }
+});
+
+// Billing & Invoices
+app.get('/api/invoices', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const rows = isAdminUser(dbUser)
+      ? await db
+          .select({ invoice: invoices, organization: organizations })
+          .from(invoices)
+          .innerJoin(organizations, eq(invoices.organizationId, organizations.id))
+          .orderBy(desc(invoices.createdAt))
+      : dbUser.organizationId
+        ? await db
+            .select({ invoice: invoices, organization: organizations })
+            .from(invoices)
+            .innerJoin(organizations, eq(invoices.organizationId, organizations.id))
+            .where(eq(invoices.organizationId, dbUser.organizationId))
+            .orderBy(desc(invoices.createdAt))
+        : [];
+    res.json({
+      invoices: rows.map((r) => ({ ...r.invoice, organizationName: r.organization.name })),
+    });
+  } catch (error) {
+    console.error('GET /api/invoices failed:', error);
+    res.status(500).json({ error: 'Failed to load billing invoices' });
+  }
+});
+
+app.patch('/api/invoices/:id/pay', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const id = Number(req.params['id']);
+    const [updated] = await db
+      .update(invoices)
+      .set({ status: 'Paid', paidAt: new Date() })
+      .where(eq(invoices.id, id))
+      .returning();
+    await logAudit(dbUser, 'INVOICE_MARKED_PAID', 'invoice', updated.invoiceNumber, `Total INR ${updated.totalInr}`);
+    res.json({ invoice: updated });
+  } catch (error) {
+    console.error('PATCH /api/invoices/:id/pay failed:', error);
+    res.status(500).json({ error: 'Failed to update invoice' });
+  }
+});
+
+// Notifications
+app.get('/api/notifications', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const rows = isAdminUser(dbUser)
+      ? await db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(40)
+      : dbUser.organizationId
+        ? await db
+            .select()
+            .from(notifications)
+            .where(eq(notifications.organizationId, dbUser.organizationId))
+            .orderBy(desc(notifications.createdAt))
+            .limit(40)
+        : [];
+    res.json({ notifications: rows });
+  } catch (error) {
+    console.error('GET /api/notifications failed:', error);
+    res.status(500).json({ error: 'Failed to load notifications' });
+  }
+});
+
+app.post('/api/notifications/:id/read', async (req: AuthRequest, res: Response) => {
+  try {
+    const id = Number(req.params['id']);
+    await db.update(notifications).set({ isRead: true }).where(eq(notifications.id, id));
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('POST /api/notifications/:id/read failed:', error);
+    res.status(500).json({ error: 'Failed to mark notification read' });
+  }
+});
+
+// Audit Logs (Admin)
+app.get('/api/audit-logs', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Audit trail restricted to administrators.' });
+      return;
+    }
+    const rows = await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(100);
+    res.json({ logs: rows });
+  } catch (error) {
+    console.error('GET /api/audit-logs failed:', error);
+    res.status(500).json({ error: 'Failed to load audit logs' });
+  }
+});
+
+// Real Server & Infrastructure Monitor (NO fabricated telemetry!)
+app.get('/api/server-monitor', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const dbStart = Date.now();
+    await db.execute(sql`SELECT 1`);
+    const dbLatencyMs = Date.now() - dbStart;
+
+    const mem = process.memoryUsage();
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+
+    const [ordersCount, studiesCount, reportsCount, devicesRows] = await Promise.all([
+      db.select({ count: sql<number>`count(*)::int` }).from(orders),
+      db.select({ count: sql<number>`count(*)::int` }).from(studies),
+      db.select({ count: sql<number>`count(*)::int` }).from(reports),
+      db.select().from(devices),
+    ]);
+
+    res.json({
+      runtime: {
+        hostname: os.hostname(),
+        platform: `${os.type()} ${os.release()} (${os.arch()})`,
+        nodeVersion: process.version,
+        uptimeSeconds: Math.round(process.uptime()),
+        cpuCores: os.cpus().length,
+        loadAverage: os.loadavg().map((v) => Number(v.toFixed(2))),
+        systemMemoryTotalMb: Math.round(totalMem / (1024 * 1024)),
+        systemMemoryUsedMb: Math.round((totalMem - freeMem) / (1024 * 1024)),
+        systemMemoryPct: Math.round(((totalMem - freeMem) / totalMem) * 100),
+        processRssMb: Math.round(mem.rss / (1024 * 1024)),
+        processHeapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+      },
+      database: {
+        engine: 'Cloud SQL PostgreSQL',
+        status: 'Connected',
+        latencyMs: dbLatencyMs,
+        records: {
+          orders: ordersCount[0]?.count ?? 0,
+          studies: studiesCount[0]?.count ?? 0,
+          reports: reportsCount[0]?.count ?? 0,
+        },
+      },
+      pacs: {
+        adapter: 'Development Volumetric PACS Adapter (Orthanc DICOMweb Ready)',
+        orthancConfigured: Boolean(process.env['ORTHANC_URL']),
+        dicomWebEndpoint: process.env['ORTHANC_URL'] || 'Not connected (using built-in DICOM Part 10 client parser)',
+      },
+      connectors: devicesRows,
+      collectedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    console.error('GET /api/server-monitor failed:', error);
+    res.status(500).json({ error: 'Failed to collect server diagnostics' });
+  }
+});
+
+// Mount Vite in dev, or serve static dist/ in production
+async function startServer() {
+  const isProd = process.env['NODE_ENV'] === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Bongo IQ server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

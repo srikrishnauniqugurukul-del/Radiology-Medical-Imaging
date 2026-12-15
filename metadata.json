@@ -1,0 +1,10 @@
+{
+  "name": "Bongo IQ — Radiology & Neuroimaging Platform",
+  "description": "Operational teleradiology, PACS, RIS, dedicated DICOM image viewer, and multi-center radiology reporting platform owned by Srikrishna bar.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

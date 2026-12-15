@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-bongo-bg: #031522;
+  --color-bongo-sidebar: #061E30;
+  --color-bongo-secondary: #082B40;
+  --color-bongo-card: #0B344D;
+  --color-bongo-cyan: #00D9F5;
+  --color-bongo-blue: #087CF0;
+  --color-bongo-gold: #FFAA00;
+  --color-bongo-silver: #F2F6FA;
+  --color-bongo-success: #10B981;
+  --color-bongo-warning: #F59E0B;
+  --color-bongo-danger: #EF4444;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Precision medical scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 217, 245, 0.45);
+}
+
+/* Diagnostic viewport crosshair cursor helper */
+.cursor-dicom-wl {
+  cursor: ns-resize;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+}
