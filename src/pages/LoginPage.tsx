@@ -1,6 +1,6 @@
 // src/pages/LoginPage.tsx
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Navigate } from 'react-router-dom';
 import {
   BellRing,
   Building2,
@@ -12,15 +12,15 @@ import {
   ShieldCheck,
   Stethoscope,
   Settings,
+  UserCircle2,
 } from 'lucide-react';
 import { BONGO_BRAIN_HERO_SRC, BongoLogo } from '../components/BongoLogo';
 import { useAuth } from '../context/AuthContext';
 
-type TargetPortal = 'client' | 'radiologist' | 'admin';
+type TargetPortal = 'client' | 'radiologist' | 'admin' | 'customer';
 
 export function LoginPage() {
   const { loginWithGoogle, error, profile } = useAuth();
-  const navigate = useNavigate();
 
   const [selectedPortal, setSelectedPortal] = useState<TargetPortal>('client');
   const [rememberMe, setRememberMe] = useState(true);
@@ -33,13 +33,6 @@ export function LoginPage() {
     try {
       sessionStorage.setItem('bongo_preferred_portal', selectedPortal);
       await loginWithGoogle();
-      const dest =
-        selectedPortal === 'admin'
-          ? '/admin/dashboard'
-          : selectedPortal === 'radiologist'
-            ? '/radiologist/worklist'
-            : '/client/dashboard';
-      navigate(dest, { replace: true });
     } catch {
       setLocalMsg('Sign-in popup was cancelled or blocked. Please allow popups and try again.');
     } finally {
@@ -53,8 +46,10 @@ export function LoginPage() {
         ? '/admin/dashboard'
         : selectedPortal === 'radiologist' && profile.canAccessRadiologist
           ? '/radiologist/worklist'
-          : '/client/dashboard';
-    navigate(dest, { replace: true });
+          : selectedPortal === 'customer'
+            ? '/customer/dashboard'
+            : '/client/dashboard';
+    return <Navigate to={dest} replace />;
   }
 
   return (
@@ -136,14 +131,15 @@ export function LoginPage() {
                 <p className="text-sm text-slate-500 mt-1">Access your authorized radiology workspace</p>
               </div>
 
-              {/* Portal Target Selector matching Poster Screen 01 */}
+              {/* Portal Target Selector matching Poster Screen 01 + Customer Portal */}
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-2">Select Workspace Portal</label>
-                <div className="grid grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-2 gap-2.5">
                   {[
                     { id: 'client' as TargetPortal, label: 'Diagnostic Center', icon: Building2 },
-                    { id: 'radiologist' as TargetPortal, label: 'Radiologist', icon: Stethoscope },
+                    { id: 'radiologist' as TargetPortal, label: 'Doctor / Radiologist', icon: Stethoscope },
                     { id: 'admin' as TargetPortal, label: 'Admin Server', icon: Settings },
+                    { id: 'customer' as TargetPortal, label: 'Customer Portal', icon: UserCircle2 },
                   ].map((item) => {
                     const Icon = item.icon;
                     const active = selectedPortal === item.id;
@@ -152,14 +148,14 @@ export function LoginPage() {
                         key={item.id}
                         type="button"
                         onClick={() => setSelectedPortal(item.id)}
-                        className={`flex flex-col items-center justify-center gap-1.5 py-3 px-2 rounded-xl border text-center transition-all ${
+                        className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-left transition-all ${
                           active
                             ? 'bg-[#087CF0]/8 border-[#087CF0] text-[#061E30] shadow-xs'
                             : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
                         }`}
                       >
-                        <Icon className={`w-5 h-5 ${active ? 'text-[#087CF0]' : 'text-slate-500'}`} />
-                        <span className="text-xs font-semibold leading-tight">{item.label}</span>
+                        <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#087CF0]' : 'text-slate-500'}`} />
+                        <span className="text-xs font-semibold leading-tight whitespace-nowrap">{item.label}</span>
                       </button>
                     );
                   })}
@@ -215,8 +211,8 @@ export function LoginPage() {
                   <span>Cryptographically Verified Firebase ID Tokens + PostgreSQL RBAC</span>
                 </div>
                 <p className="leading-relaxed">
-                  Authorized platform administrators can switch seamlessly across Super Admin (C), Diagnostic Center (D), and
-                  Radiologist Workstation (E) panels after sign-in.
+                  Authorized platform administrators can switch seamlessly across Admin Server, Diagnostic Center,
+                  Doctor Workstation, and Customer Portal after sign-in.
                 </p>
               </div>
             </div>

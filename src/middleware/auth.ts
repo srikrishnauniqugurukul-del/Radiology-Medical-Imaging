@@ -14,6 +14,7 @@ export interface AuthRequest extends Request {
     organizationId: number | null;
     branchId: number | null;
     credentials: string;
+    phone: string;
   };
 }
 

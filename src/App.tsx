@@ -13,6 +13,10 @@ import { ReportDetailPage } from './pages/ReportDetailPage';
 import { DicomViewerPage } from './pages/DicomViewerPage';
 import { RadiologistWorklistPage } from './pages/RadiologistWorklistPage';
 import { RadiologistWorkstationPage } from './pages/RadiologistWorkstationPage';
+import { CustomerDashboardPage } from './pages/CustomerDashboardPage';
+import { CustomerReportsPage } from './pages/CustomerReportsPage';
+import { CustomerBookScanPage } from './pages/CustomerBookScanPage';
+import { CustomerModulesPage } from './pages/CustomerModulesPage';
 
 function RequireAuthRoute({
   children,
@@ -62,6 +66,7 @@ function DefaultRedirect() {
   const pref = sessionStorage.getItem('bongo_preferred_portal');
   if (pref === 'admin' && profile.canAccessAdmin) return <Navigate to="/admin/dashboard" replace />;
   if (pref === 'radiologist' && profile.canAccessRadiologist) return <Navigate to="/radiologist/worklist" replace />;
+  if (pref === 'customer' || profile.role === 'Customer / Patient') return <Navigate to="/customer/dashboard" replace />;
   return <Navigate to="/client/dashboard" replace />;
 }
 
@@ -324,6 +329,80 @@ export default function App() {
             element={
               <RequireAuthRoute requireRadiologist>
                 <RadiologistWorklistPage section="history" />
+              </RequireAuthRoute>
+            }
+          />
+
+          {/* Customer / Patient Self-Service Portal Routes */}
+          <Route
+            path="/customer/dashboard"
+            element={
+              <RequireAuthRoute>
+                <CustomerDashboardPage />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/reports"
+            element={
+              <RequireAuthRoute>
+                <CustomerReportsPage />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/reports/:id"
+            element={
+              <RequireAuthRoute>
+                <ReportDetailPage mode="customer" />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/book"
+            element={
+              <RequireAuthRoute>
+                <CustomerBookScanPage />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/appointments"
+            element={
+              <RequireAuthRoute>
+                <CustomerModulesPage view="appointments" />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/verify"
+            element={
+              <RequireAuthRoute>
+                <CustomerModulesPage view="verify" />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/billing"
+            element={
+              <RequireAuthRoute>
+                <CustomerModulesPage view="billing" />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/profile"
+            element={
+              <RequireAuthRoute>
+                <CustomerModulesPage view="profile" />
+              </RequireAuthRoute>
+            }
+          />
+          <Route
+            path="/customer/support"
+            element={
+              <RequireAuthRoute>
+                <CustomerModulesPage view="support" />
               </RequireAuthRoute>
             }
           />

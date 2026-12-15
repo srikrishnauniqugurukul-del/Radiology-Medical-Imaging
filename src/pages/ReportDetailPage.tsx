@@ -34,7 +34,7 @@ interface OrderDetailPayload {
   reportVersions: ReportVersionRecord[];
 }
 
-export function ReportDetailPage() {
+export function ReportDetailPage({ mode = 'client' }: { mode?: 'client' | 'customer' }) {
   const { id } = useParams();
   const navigate = useNavigate();
 
@@ -45,12 +45,13 @@ export function ReportDetailPage() {
   useEffect(() => {
     if (!id) return;
     setLoading(true);
-    authFetch(`/api/orders/${id}`)
+    const querySuffix = mode === 'customer' ? '?mode=customer' : '';
+    authFetch(`/api/orders/${id}${querySuffix}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => setPayload(data))
       .catch(console.error)
       .finally(() => setLoading(false));
-  }, [id]);
+  }, [id, mode]);
 
   const handleDownloadPdf = async () => {
     if (!payload?.report) return;
@@ -78,18 +79,18 @@ export function ReportDetailPage() {
 
   return (
     <PortalLayout
-      mode="client"
-      title="Report Details & Delivery"
+      mode={mode}
+      title={mode === 'customer' ? 'My Radiology Report & Images' : 'Report Details & Delivery'}
       subtitle={payload ? `${payload.order.accessionNumber} · ${payload.patient.fullName}` : 'Loading report...'}
       actions={
         <div className="flex items-center gap-2 no-print">
           <button
             type="button"
-            onClick={() => navigate('/client/orders')}
+            onClick={() => navigate(mode === 'customer' ? '/customer/reports' : '/client/orders')}
             className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 flex items-center gap-1"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Orders</span>
+            <span>{mode === 'customer' ? 'My Reports' : 'Orders'}</span>
           </button>
           {payload?.study && (
             <button

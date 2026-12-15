@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { count, eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  appointments,
   auditLogs,
   branches,
   devices,
@@ -16,6 +17,7 @@ import {
   reports,
   series,
   studies,
+  supportTickets,
   templates,
   users,
 } from './schema.ts';
@@ -36,6 +38,7 @@ export function ensureSeeded(): Promise<void> {
 async function runIdempotentSeed(): Promise<void> {
   const existingOrgs = await db.select({ value: count() }).from(organizations);
   if ((existingOrgs[0]?.value ?? 0) > 0) {
+    await ensureCustomerSeedData();
     return;
   }
 
@@ -1118,4 +1121,102 @@ async function runIdempotentSeed(): Promise<void> {
 
   // Ensure radArindam's email check isn't unused
   await db.select().from(organizations).where(eq(organizations.id, cityNeuro.id)).limit(1);
+
+  await ensureCustomerSeedData();
 }
+
+async function ensureCustomerSeedData(): Promise<void> {
+  const existingAppts = await db.select({ value: count() }).from(appointments);
+  if ((existingAppts[0]?.value ?? 0) === 0) {
+    const allOrgs = await db.select().from(organizations).orderBy(organizations.id);
+    const allBranches = await db.select().from(branches).orderBy(branches.id);
+    const firstOrg = allOrgs[0];
+    if (firstOrg) {
+      const secondOrg = allOrgs[1] ?? firstOrg;
+      const firstBranch = allBranches.find((b) => b.organizationId === firstOrg.id) ?? null;
+      const secondBranch = allBranches.find((b) => b.organizationId === secondOrg.id) ?? null;
+      const tomorrow = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const nextWeek = new Date(Date.now() + 4 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const lastWeek = new Date(Date.now() - 5 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+
+      await db.insert(appointments).values([
+        {
+          bookingCode: 'BK-2026-8410',
+          organizationId: firstOrg.id,
+          branchId: firstBranch?.id ?? null,
+          patientName: 'Amit Das',
+          patientAge: 42,
+          patientSex: 'M',
+          patientPhone: '9830100784',
+          modality: 'MRI',
+          bodyPart: 'Brain (Follow-up)',
+          studyDescription: 'MRI Brain Follow-up (3T)',
+          referringPhysician: 'Dr. S. Mukherjee',
+          clinicalNotes: 'Follow-up neuroimaging after 3-week headache therapy.',
+          preferredDate: tomorrow,
+          timeSlot: '10:30 AM - 11:00 AM',
+          estimatedAmountInr: 4500,
+          paymentStatus: 'Paid',
+          status: 'Confirmed',
+        },
+        {
+          bookingCode: 'BK-2026-8412',
+          organizationId: secondOrg.id,
+          branchId: secondBranch?.id ?? null,
+          patientName: 'Rina Sarkar',
+          patientAge: 36,
+          patientSex: 'F',
+          patientPhone: '9830100783',
+          modality: 'CT',
+          bodyPart: 'Cervical Spine',
+          studyDescription: 'CT Cervical Spine 3D Reformat',
+          referringPhysician: 'Dr. P. Bhattacharya',
+          clinicalNotes: 'Bony alignment assessment prior to orthopedic consultation.',
+          preferredDate: nextWeek,
+          timeSlot: '02:00 PM - 02:30 PM',
+          estimatedAmountInr: 2800,
+          paymentStatus: 'Pending',
+          status: 'Scheduled',
+        },
+        {
+          bookingCode: 'BK-2026-8395',
+          organizationId: firstOrg.id,
+          branchId: firstBranch?.id ?? null,
+          patientName: 'Subho Mitra',
+          patientAge: 58,
+          patientSex: 'M',
+          patientPhone: '9830100782',
+          modality: 'CT',
+          bodyPart: 'Brain',
+          studyDescription: 'CT Brain (Plain)',
+          referringPhysician: 'Dr. R. Bose',
+          clinicalNotes: 'Completed STAT scan; finalized PDF report delivered.',
+          preferredDate: lastWeek,
+          timeSlot: '09:00 AM - 09:30 AM',
+          estimatedAmountInr: 2200,
+          paymentStatus: 'Paid',
+          status: 'Completed',
+        },
+      ]);
+    }
+  }
+
+  const existingTickets = await db.select({ value: count() }).from(supportTickets);
+  if ((existingTickets[0]?.value ?? 0) === 0) {
+    const allOrgs = await db.select().from(organizations).orderBy(organizations.id);
+    await db.insert(supportTickets).values([
+      {
+        ticketCode: 'SUP-BIQ-1041',
+        organizationId: allOrgs[0]?.id ?? null,
+        category: 'Report Inquiry',
+        subject: 'Requesting DICOM CD / Digital Viewer Link for BQ-000782',
+        message: 'Please confirm how my consulting neurologist can verify the QR hash on my CT Brain report.',
+        accessionNumber: 'BQ-000782',
+        phone: '9002413094',
+        status: 'Resolved',
+        resolutionNote: 'Verification hash BIQ-active on Customer Verify tab and full-screen DICOM viewer enabled.',
+      },
+    ]);
+  }
+}
+

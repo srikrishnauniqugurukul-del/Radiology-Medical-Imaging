@@ -294,3 +294,44 @@ export const auditLogs = pgTable('audit_logs', {
   details: text('details').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+export const appointments = pgTable('appointments', {
+  id: serial('id').primaryKey(),
+  bookingCode: text('booking_code').notNull().unique(),
+  userId: integer('user_id').references(() => users.id),
+  organizationId: integer('organization_id')
+    .references(() => organizations.id)
+    .notNull(),
+  branchId: integer('branch_id').references(() => branches.id),
+  patientName: text('patient_name').notNull(),
+  patientAge: integer('patient_age').notNull(),
+  patientSex: text('patient_sex').notNull().default('M'),
+  patientPhone: text('patient_phone').notNull().default(''),
+  modality: text('modality').notNull(), // MRI | CT | X-Ray | USG | PET-CT
+  bodyPart: text('body_part').notNull(),
+  studyDescription: text('study_description').notNull(),
+  referringPhysician: text('referring_physician').notNull().default(''),
+  clinicalNotes: text('clinical_notes').notNull().default(''),
+  preferredDate: text('preferred_date').notNull(),
+  timeSlot: text('time_slot').notNull(),
+  estimatedAmountInr: integer('estimated_amount_inr').notNull().default(0),
+  paymentStatus: text('payment_status').notNull().default('Pending'), // Pending | Paid
+  status: text('status').notNull().default('Confirmed'), // Scheduled | Confirmed | Completed | Cancelled
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const supportTickets = pgTable('support_tickets', {
+  id: serial('id').primaryKey(),
+  ticketCode: text('ticket_code').notNull().unique(),
+  userId: integer('user_id').references(() => users.id),
+  organizationId: integer('organization_id').references(() => organizations.id),
+  category: text('category').notNull().default('Report Inquiry'), // Report Inquiry | Appointment | Billing | DICOM Access | Technical
+  subject: text('subject').notNull(),
+  message: text('message').notNull(),
+  accessionNumber: text('accession_number').notNull().default(''),
+  phone: text('phone').notNull().default(''),
+  status: text('status').notNull().default('Open'), // Open | In Progress | Resolved
+  resolutionNote: text('resolution_note').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+

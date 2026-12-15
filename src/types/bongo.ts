@@ -11,10 +11,12 @@ export interface UserProfile {
   organizationId: number | null;
   branchId: number | null;
   credentials: string;
+  phone?: string;
   isOwner: boolean;
   canAccessAdmin: boolean;
   canAccessRadiologist: boolean;
   canAccessClient: boolean;
+  canAccessCustomer: boolean;
 }
 
 export interface OrganizationRecord {
@@ -227,3 +229,44 @@ export interface AuditLogRecord {
   details: string;
   createdAt: string;
 }
+
+export interface AppointmentRecord {
+  id: number;
+  bookingCode: string;
+  userId: number | null;
+  organizationId: number;
+  organizationName?: string;
+  branchId: number | null;
+  branchName?: string;
+  patientName: string;
+  patientAge: number;
+  patientSex: string;
+  patientPhone: string;
+  modality: string;
+  bodyPart: string;
+  studyDescription: string;
+  referringPhysician: string;
+  clinicalNotes: string;
+  preferredDate: string;
+  timeSlot: string;
+  estimatedAmountInr: number;
+  paymentStatus: 'Pending' | 'Paid' | string;
+  status: 'Scheduled' | 'Confirmed' | 'Completed' | 'Cancelled' | string;
+  createdAt: string;
+}
+
+export interface SupportTicketRecord {
+  id: number;
+  ticketCode: string;
+  userId: number | null;
+  organizationId: number | null;
+  category: string;
+  subject: string;
+  message: string;
+  accessionNumber: string;
+  phone: string;
+  status: 'Open' | 'In Progress' | 'Resolved' | string;
+  resolutionNote: string;
+  createdAt: string;
+}
+

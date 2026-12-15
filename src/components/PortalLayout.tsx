@@ -6,6 +6,8 @@ import {
   BarChart3,
   Bell,
   Building2,
+  CalendarCheck2,
+  CalendarPlus,
   CheckCircle2,
   ClipboardList,
   Command,
@@ -28,6 +30,7 @@ import {
   Stethoscope,
   UploadCloud,
   UserCheck,
+  UserCircle2,
   Users,
   X,
 } from 'lucide-react';
@@ -36,7 +39,7 @@ import { useAuth } from '../context/AuthContext';
 import { authFetch } from '../lib/firebase';
 import type { NotificationRecord } from '../types/bongo';
 
-export type PortalMode = 'admin' | 'client' | 'radiologist';
+export type PortalMode = 'admin' | 'client' | 'radiologist' | 'customer';
 
 interface NavItem {
   label: string;
@@ -83,6 +86,17 @@ const RADIOLOGIST_NAV: NavItem[] = [
   { label: 'Support & About', labelBn: 'সাপোর্ট', path: '/support', icon: HelpCircle },
 ];
 
+const CUSTOMER_NAV: NavItem[] = [
+  { label: 'Dashboard', labelBn: 'কাস্টমার হোম', path: '/customer/dashboard', icon: LayoutDashboard },
+  { label: 'My Reports & Scans', labelBn: 'আমার রিপোর্ট ও স্ক্যান', path: '/customer/reports', icon: FileText },
+  { label: 'Book a Scan', labelBn: 'নতুন স্ক্যান বুকিং', path: '/customer/book', icon: CalendarPlus },
+  { label: 'Appointments', labelBn: 'অ্যাপয়েন্টমেন্ট', path: '/customer/appointments', icon: CalendarCheck2 },
+  { label: 'Verify Report', labelBn: 'রিপোর্ট যাচাই', path: '/customer/verify', icon: ShieldCheck },
+  { label: 'Bills & Receipts', labelBn: 'বিল ও রসিদ', path: '/customer/billing', icon: CreditCard },
+  { label: 'Profile & Family', labelBn: 'প্রোফাইল ও পরিবার', path: '/customer/profile', icon: UserCircle2 },
+  { label: 'Help & Support', labelBn: 'হেল্প ও সাপোর্ট', path: '/customer/support', icon: HelpCircle },
+];
+
 interface PortalLayoutProps {
   mode: PortalMode;
   title: string;
@@ -103,7 +117,14 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
 
   const isDarkWorkspace = mode === 'admin' || mode === 'radiologist';
-  const navItems = mode === 'admin' ? ADMIN_NAV : mode === 'radiologist' ? RADIOLOGIST_NAV : CLIENT_NAV;
+  const navItems =
+    mode === 'admin'
+      ? ADMIN_NAV
+      : mode === 'radiologist'
+        ? RADIOLOGIST_NAV
+        : mode === 'customer'
+          ? CUSTOMER_NAV
+          : CLIENT_NAV;
 
   useEffect(() => {
     let active = true;
@@ -145,6 +166,9 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
     ...(profile?.canAccessAdmin ? [{ label: 'Switch to Super Admin Server (Panel C)', path: '/admin/dashboard', group: 'PORTAL' }] : []),
     { label: 'Switch to Diagnostic Center Portal (Panel D)', path: '/client/dashboard', group: 'PORTAL' },
     ...(profile?.canAccessRadiologist ? [{ label: 'Switch to Radiologist Workstation (Panel E)', path: '/radiologist/worklist', group: 'PORTAL' }] : []),
+    { label: 'Switch to Customer / Patient Portal', path: '/customer/dashboard', group: 'PORTAL' },
+    { label: 'Book a New Radiology Scan (Customer)', path: '/customer/book', group: 'ACTION' },
+    { label: 'Verify Signed Report Hash / QR', path: '/customer/verify', group: 'ACTION' },
     { label: 'Create New Order & Upload DICOM', path: '/client/orders/new', group: 'ACTION' },
     { label: 'Support & Platform About (Ph: 9002413094)', path: '/support', group: 'HELP' },
   ].filter((c) => !cmdQuery.trim() || c.label.toLowerCase().includes(cmdQuery.toLowerCase()));
@@ -158,7 +182,17 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
         }`}
       >
         <div className="h-16 px-4 flex items-center justify-between border-b border-white/10 shrink-0">
-          <Link to={mode === 'admin' ? '/admin/dashboard' : mode === 'radiologist' ? '/radiologist/worklist' : '/client/dashboard'}>
+          <Link
+            to={
+              mode === 'admin'
+                ? '/admin/dashboard'
+                : mode === 'radiologist'
+                  ? '/radiologist/worklist'
+                  : mode === 'customer'
+                    ? '/customer/dashboard'
+                    : '/client/dashboard'
+            }
+          >
             <BongoLogo variant="dark" size="sm" />
           </Link>
           <button
@@ -171,44 +205,51 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
           </button>
         </div>
 
-        {/* Role Portal Switcher (Visible when user has multi-portal authorization) */}
-        {(profile?.canAccessAdmin || profile?.canAccessRadiologist) && (
-          <div className="px-3 pt-3 pb-2 border-b border-white/10">
-            <div className="grid grid-cols-3 gap-1 p-1 bg-[#031522] rounded-lg text-[11px] font-medium">
-              {profile.canAccessAdmin && (
-                <button
-                  type="button"
-                  onClick={() => navigate('/admin/dashboard')}
-                  className={`py-1.5 px-1.5 rounded-md transition-colors whitespace-nowrap ${
-                    mode === 'admin' ? 'bg-[#087CF0] text-white' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Admin
-                </button>
-              )}
+        {/* Role Portal Switcher — Seamless switching across Admin, Center, Doctor & Customer Panels */}
+        <div className="px-3 pt-3 pb-2 border-b border-white/10">
+          <div className="grid grid-cols-2 gap-1 p-1 bg-[#031522] rounded-lg text-[11px] font-medium">
+            {profile?.canAccessAdmin && (
               <button
                 type="button"
-                onClick={() => navigate('/client/dashboard')}
-                className={`py-1.5 px-1.5 rounded-md transition-colors whitespace-nowrap ${
-                  mode === 'client' ? 'bg-[#087CF0] text-white' : 'text-slate-400 hover:text-white'
+                onClick={() => navigate('/admin/dashboard')}
+                className={`py-1.5 px-2 rounded-md transition-colors whitespace-nowrap ${
+                  mode === 'admin' ? 'bg-[#087CF0] text-white' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                Center
+                Admin
               </button>
-              {profile.canAccessRadiologist && (
-                <button
-                  type="button"
-                  onClick={() => navigate('/radiologist/worklist')}
-                  className={`py-1.5 px-1.5 rounded-md transition-colors whitespace-nowrap ${
-                    mode === 'radiologist' ? 'bg-[#087CF0] text-white' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Doctor
-                </button>
-              )}
-            </div>
+            )}
+            <button
+              type="button"
+              onClick={() => navigate('/client/dashboard')}
+              className={`py-1.5 px-2 rounded-md transition-colors whitespace-nowrap ${
+                mode === 'client' ? 'bg-[#087CF0] text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Center
+            </button>
+            {profile?.canAccessRadiologist && (
+              <button
+                type="button"
+                onClick={() => navigate('/radiologist/worklist')}
+                className={`py-1.5 px-2 rounded-md transition-colors whitespace-nowrap ${
+                  mode === 'radiologist' ? 'bg-[#087CF0] text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Doctor
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => navigate('/customer/dashboard')}
+              className={`py-1.5 px-2 rounded-md transition-colors whitespace-nowrap ${
+                mode === 'customer' ? 'bg-[#087CF0] text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Customer
+            </button>
           </div>
-        )}
+        </div>
 
         {/* Navigation Links */}
         <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">

@@ -3,9 +3,10 @@ import crypto from 'crypto';
 import os from 'os';
 import path from 'path';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { desc, eq, sql } from 'drizzle-orm';
+import { desc, eq, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
+  appointments,
   auditLogs,
   branches,
   devices,
@@ -20,6 +21,7 @@ import {
   reports,
   series,
   studies,
+  supportTickets,
   templates,
   users,
 } from './src/db/schema.ts';
@@ -112,6 +114,7 @@ async function attachDbUser(req: AuthRequest, res: Response, next: NextFunction)
       organizationId: record.organizationId,
       branchId: record.branchId,
       credentials: record.credentials,
+      phone: record.phone,
     };
 
     next();
@@ -192,6 +195,7 @@ app.get('/api/me', async (req: AuthRequest, res: Response) => {
         canAccessAdmin: isAdmin,
         canAccessRadiologist: canReport(dbUser),
         canAccessClient: true,
+        canAccessCustomer: true,
       },
       organization: myOrg,
       organizations: isAdmin ? allOrgs : myOrg ? [myOrg] : [],
@@ -492,8 +496,17 @@ app.get('/api/orders/:id', async (req: AuthRequest, res: Response) => {
       return;
     }
 
-    // Tenant authorization check
-    if (!isAdminUser(dbUser) && !canReport(dbUser) && row.order.organizationId !== dbUser.organizationId) {
+    // Tenant & patient-level authorization check
+    if (isCustomerOnlyRole(dbUser)) {
+      const phoneMatch =
+        Boolean(dbUser.phone) &&
+        Boolean(row.patient.phone) &&
+        row.patient.phone.replace(/\D/g, '') === dbUser.phone.replace(/\D/g, '');
+      if (row.order.createdByUserId !== dbUser.id && !phoneMatch) {
+        res.status(403).json({ error: 'Forbidden: Order belongs to another patient' });
+        return;
+      }
+    } else if (!isAdminUser(dbUser) && !canReport(dbUser) && row.order.organizationId !== dbUser.organizationId) {
       res.status(403).json({ error: 'Forbidden: Order belongs to another organization' });
       return;
     }
@@ -510,9 +523,13 @@ app.get('/api/orders/:id', async (req: AuthRequest, res: Response) => {
       : [];
 
     const report = reportRows[0] ?? null;
-    // Company clients may only view finalized/amended reports, not unverified drafts
+    const isCustomerPreview = String(req.query['mode'] ?? '') === 'customer' || dbUser.role === 'Customer / Patient';
+    // Customers & diagnostic center clients only view finalized/amended reports, never unverified drafts
     const visibleReport =
-      report && (isAdminUser(dbUser) || canReport(dbUser) || report.status === 'Finalized' || report.status === 'Amended')
+      report &&
+      (report.status === 'Finalized' ||
+        report.status === 'Amended' ||
+        (!isCustomerPreview && (isAdminUser(dbUser) || canReport(dbUser))))
         ? report
         : null;
 
@@ -887,7 +904,16 @@ app.get('/api/studies/:studyId', async (req: AuthRequest, res: Response) => {
       return;
     }
 
-    if (!isAdminUser(dbUser) && !canReport(dbUser) && ordInfo.order.organizationId !== dbUser.organizationId) {
+    if (isCustomerOnlyRole(dbUser)) {
+      const phoneMatch =
+        Boolean(dbUser.phone) &&
+        Boolean(ordInfo.patient.phone) &&
+        ordInfo.patient.phone.replace(/\D/g, '') === dbUser.phone.replace(/\D/g, '');
+      if (ordInfo.order.createdByUserId !== dbUser.id && !phoneMatch) {
+        res.status(403).json({ error: 'Forbidden: Study belongs to another patient' });
+        return;
+      }
+    } else if (!isAdminUser(dbUser) && !canReport(dbUser) && ordInfo.order.organizationId !== dbUser.organizationId) {
       res.status(403).json({ error: 'Forbidden: Study belongs to another organization' });
       return;
     }
@@ -1685,6 +1711,475 @@ app.get('/api/server-monitor', async (req: AuthRequest, res: Response) => {
   } catch (error) {
     console.error('GET /api/server-monitor failed:', error);
     res.status(500).json({ error: 'Failed to collect server diagnostics' });
+  }
+});
+
+// ============================================================================
+// CUSTOMER / PATIENT PANEL API ROUTES (/api/customer/*)
+// ============================================================================
+
+const ALLOWED_APPOINTMENT_MODALITIES = new Set(['MRI', 'CT', 'X-Ray', 'USG', 'PET-CT', 'Mammography']);
+const DEFAULT_CUSTOMER_RATES: Record<string, number> = {
+  MRI: 4500,
+  CT: 2600,
+  'X-Ray': 550,
+  USG: 1100,
+  'PET-CT': 12500,
+  Mammography: 1800,
+};
+
+function isCustomerOnlyRole(dbUser: NonNullable<AuthRequest['dbUser']>): boolean {
+  return dbUser.role === 'Customer / Patient' && !isAdminUser(dbUser) && !canReport(dbUser);
+}
+
+// Customer Portal Overview (Dashboard KPIs, Scans, Patients, Centers, Appointments)
+app.get('/api/customer/overview', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const requestedPatientId = req.query['patientId'] ? Number(req.query['patientId']) : null;
+    const customerOnly = isCustomerOnlyRole(dbUser);
+
+    const [allOrderRows, allOrgs, allBranches, allApptRows] = await Promise.all([
+      db
+        .select({
+          order: orders,
+          patient: patients,
+          organization: organizations,
+          study: studies,
+          report: reports,
+        })
+        .from(orders)
+        .innerJoin(patients, eq(orders.patientId, patients.id))
+        .innerJoin(organizations, eq(orders.organizationId, organizations.id))
+        .leftJoin(studies, eq(studies.orderId, orders.id))
+        .leftJoin(reports, eq(reports.orderId, orders.id))
+        .orderBy(desc(orders.createdAt)),
+      db.select().from(organizations).where(eq(organizations.isActive, true)).orderBy(organizations.id),
+      db.select().from(branches).where(eq(branches.isActive, true)).orderBy(branches.id),
+      db
+        .select({
+          appointment: appointments,
+          organization: organizations,
+          branch: branches,
+        })
+        .from(appointments)
+        .innerJoin(organizations, eq(appointments.organizationId, organizations.id))
+        .leftJoin(branches, eq(appointments.branchId, branches.id))
+        .orderBy(desc(appointments.createdAt)),
+    ]);
+
+    // Scope orders safely: customer-only accounts only see orders matching their phone or createdByUserId
+    const accessibleOrderRows = customerOnly
+      ? allOrderRows.filter(
+          (r) =>
+            r.order.createdByUserId === dbUser.id ||
+            (dbUser.phone && r.patient.phone && r.patient.phone.replace(/\D/g, '') === dbUser.phone.replace(/\D/g, '')),
+        )
+      : isAdminUser(dbUser)
+        ? allOrderRows
+        : allOrderRows.filter((r) => !dbUser.organizationId || r.order.organizationId === dbUser.organizationId);
+
+    // Distinct patients for family / profile selector
+    const patientMap = new Map<number, { id: number; fullName: string; patientCode: string; age: number; sex: string; phone: string }>();
+    for (const r of accessibleOrderRows) {
+      if (!patientMap.has(r.patient.id)) {
+        patientMap.set(r.patient.id, {
+          id: r.patient.id,
+          fullName: r.patient.fullName,
+          patientCode: r.patient.patientCode,
+          age: r.patient.age,
+          sex: r.patient.sex,
+          phone: r.patient.phone,
+        });
+      }
+    }
+    const availablePatients = Array.from(patientMap.values());
+
+    const filteredRows =
+      requestedPatientId && Number.isInteger(requestedPatientId) && requestedPatientId > 0
+        ? accessibleOrderRows.filter((r) => r.patient.id === requestedPatientId)
+        : accessibleOrderRows;
+
+    const formattedOrders = filteredRows.map((r) => {
+      const isFinalReport = r.report && (r.report.status === 'Finalized' || r.report.status === 'Amended');
+      return {
+        ...r.order,
+        patientName: r.patient.fullName,
+        patientCode: r.patient.patientCode,
+        patientAge: r.patient.age,
+        patientSex: r.patient.sex,
+        patientPhone: r.patient.phone,
+        organizationName: r.organization.name,
+        studyId: r.study?.id ?? null,
+        studyInstanceUid: r.study?.studyInstanceUid ?? null,
+        volumeProfile: r.study?.volumeProfile ?? 'mri_brain_t2',
+        reportId: isFinalReport ? r.report!.id : null,
+        reportVerificationHash: isFinalReport ? r.report!.verificationHash : '',
+        criticalFinding: isFinalReport ? r.report!.criticalFinding : false,
+      };
+    });
+
+    const accessibleAppts = allApptRows
+      .filter((a) => {
+        if (!customerOnly) return true;
+        return (
+          a.appointment.userId === dbUser.id ||
+          (dbUser.phone && a.appointment.patientPhone.replace(/\D/g, '') === dbUser.phone.replace(/\D/g, ''))
+        );
+      })
+      .map((a) => ({
+        ...a.appointment,
+        organizationName: a.organization.name,
+        branchName: a.branch?.name ?? '',
+      }));
+
+    const reportsReady = formattedOrders.filter((o) => Boolean(o.reportId) || ['Delivered', 'Report Ready', 'Signed'].includes(o.status)).length;
+    const inProgress = formattedOrders.filter((o) => !['Delivered', 'Report Ready', 'Signed', 'Cancelled'].includes(o.status)).length;
+    const upcomingAppointments = accessibleAppts.filter((a) => a.status === 'Scheduled' || a.status === 'Confirmed');
+
+    res.json({
+      metrics: {
+        totalScans: formattedOrders.length,
+        reportsReady,
+        upcomingAppointments: upcomingAppointments.length,
+        inProgress,
+      },
+      orders: formattedOrders,
+      patients: availablePatients,
+      appointments: accessibleAppts,
+      organizations: allOrgs,
+      branches: allBranches,
+    });
+  } catch (error) {
+    console.error('GET /api/customer/overview failed:', error);
+    res.status(500).json({ error: 'Failed to load customer dashboard' });
+  }
+});
+
+// Customer Appointments List
+app.get('/api/customer/appointments', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const customerOnly = isCustomerOnlyRole(dbUser);
+
+    const rows = await db
+      .select({
+        appointment: appointments,
+        organization: organizations,
+        branch: branches,
+      })
+      .from(appointments)
+      .innerJoin(organizations, eq(appointments.organizationId, organizations.id))
+      .leftJoin(branches, eq(appointments.branchId, branches.id))
+      .orderBy(desc(appointments.createdAt));
+
+    const filtered = rows
+      .filter((r) => {
+        if (!customerOnly) return true;
+        return (
+          r.appointment.userId === dbUser.id ||
+          (dbUser.phone && r.appointment.patientPhone.replace(/\D/g, '') === dbUser.phone.replace(/\D/g, ''))
+        );
+      })
+      .map((r) => ({
+        ...r.appointment,
+        organizationName: r.organization.name,
+        branchName: r.branch?.name ?? '',
+      }));
+
+    res.json({ appointments: filtered });
+  } catch (error) {
+    console.error('GET /api/customer/appointments failed:', error);
+    res.status(500).json({ error: 'Failed to load appointments' });
+  }
+});
+
+// Book a New Scan Appointment
+app.post('/api/customer/appointments', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const body = req.body ?? {};
+    const organizationId = Number(body.organizationId);
+    const branchId = body.branchId ? Number(body.branchId) : null;
+    const patientName = String(body.patientName ?? '').trim();
+    const patientAge = Number(body.patientAge);
+    const patientSex = String(body.patientSex ?? 'M').trim().toUpperCase().slice(0, 1);
+    const patientPhone = String(body.patientPhone ?? dbUser.phone ?? '').trim();
+    const modality = String(body.modality ?? 'MRI').trim();
+    const bodyPart = String(body.bodyPart ?? 'Brain').trim();
+    const studyDescription = String(body.studyDescription ?? `${modality} ${bodyPart}`).trim();
+    const preferredDate = String(body.preferredDate ?? '').trim();
+    const timeSlot = String(body.timeSlot ?? '10:00 AM - 10:30 AM').trim();
+
+    if (!Number.isInteger(organizationId) || organizationId <= 0) {
+      res.status(400).json({ error: 'Please select a valid diagnostic center.' });
+      return;
+    }
+    if (!patientName || !Number.isFinite(patientAge) || patientAge < 0 || patientAge > 130) {
+      res.status(400).json({ error: 'Please provide a valid patient name and age.' });
+      return;
+    }
+    if (!ALLOWED_APPOINTMENT_MODALITIES.has(modality)) {
+      res.status(400).json({ error: 'Invalid imaging modality selected.' });
+      return;
+    }
+    if (!preferredDate || !/^\d{4}-\d{2}-\d{2}$/.test(preferredDate)) {
+      res.status(400).json({ error: 'Please select a valid preferred appointment date (YYYY-MM-DD).' });
+      return;
+    }
+
+    const orgRows = await db.select().from(organizations).where(eq(organizations.id, organizationId)).limit(1);
+    if (!orgRows[0]) {
+      res.status(404).json({ error: 'Selected diagnostic center not found.' });
+      return;
+    }
+
+    // Server-side fee calculation (never blindly trust client amount)
+    const estimatedAmountInr = DEFAULT_CUSTOMER_RATES[modality] ?? 2000;
+    const bookingCode = `BK-2026-${Math.floor(1000 + Math.random() * 8999)}`;
+
+    const [created] = await db
+      .insert(appointments)
+      .values({
+        bookingCode,
+        userId: dbUser.id,
+        organizationId,
+        branchId: branchId && Number.isInteger(branchId) ? branchId : null,
+        patientName,
+        patientAge: Math.round(patientAge),
+        patientSex: ['M', 'F', 'O'].includes(patientSex) ? patientSex : 'O',
+        patientPhone,
+        modality,
+        bodyPart,
+        studyDescription,
+        referringPhysician: String(body.referringPhysician ?? '').trim(),
+        clinicalNotes: String(body.clinicalNotes ?? '').trim(),
+        preferredDate,
+        timeSlot,
+        estimatedAmountInr,
+        paymentStatus: 'Pending',
+        status: 'Confirmed',
+      })
+      .returning();
+
+    await db.insert(notifications).values({
+      userId: dbUser.id,
+      organizationId,
+      type: 'info',
+      title: `Scan Appointment Confirmed — ${bookingCode}`,
+      message: `${patientName} · ${studyDescription} scheduled at ${orgRows[0].name} on ${preferredDate} (${timeSlot}).`,
+    });
+
+    await logAudit(dbUser, 'APPOINTMENT_BOOKED', 'appointment', bookingCode, `${studyDescription} at ${orgRows[0].name}`);
+
+    res.status(201).json({
+      appointment: {
+        ...created,
+        organizationName: orgRows[0].name,
+      },
+    });
+  } catch (error) {
+    console.error('POST /api/customer/appointments failed:', error);
+    res.status(500).json({ error: 'Failed to book scan appointment.' });
+  }
+});
+
+// Update Appointment (Cancel, Reschedule, or Record Payment)
+app.patch('/api/customer/appointments/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid appointment ID' });
+      return;
+    }
+
+    const existingRows = await db.select().from(appointments).where(eq(appointments.id, id)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Appointment not found' });
+      return;
+    }
+
+    if (isCustomerOnlyRole(dbUser) && existing.userId !== dbUser.id) {
+      res.status(403).json({ error: 'Forbidden: You can only manage your own appointments.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const updates: Partial<typeof appointments.$inferInsert> = {};
+    if (body.status && ['Scheduled', 'Confirmed', 'Cancelled'].includes(String(body.status))) {
+      updates.status = String(body.status);
+    }
+    if (body.preferredDate && /^\d{4}-\d{2}-\d{2}$/.test(String(body.preferredDate))) {
+      updates.preferredDate = String(body.preferredDate);
+    }
+    if (body.timeSlot && String(body.timeSlot).trim().length > 0) {
+      updates.timeSlot = String(body.timeSlot).trim();
+    }
+    if (body.paymentStatus && ['Pending', 'Paid'].includes(String(body.paymentStatus))) {
+      updates.paymentStatus = String(body.paymentStatus);
+    }
+
+    const [updated] = await db
+      .update(appointments)
+      .set(updates)
+      .where(eq(appointments.id, id))
+      .returning();
+
+    await logAudit(dbUser, 'APPOINTMENT_UPDATED', 'appointment', existing.bookingCode, JSON.stringify(updates));
+    res.json({ appointment: updated });
+  } catch (error) {
+    console.error('PATCH /api/customer/appointments/:id failed:', error);
+    res.status(500).json({ error: 'Failed to update appointment' });
+  }
+});
+
+// Verify Report Authenticity by Accession Number or SHA-256 Verification Hash
+app.get('/api/customer/verify', async (req: AuthRequest, res: Response) => {
+  try {
+    const rawQuery = String(req.query['q'] ?? '').trim().toUpperCase();
+    if (!rawQuery || rawQuery.length < 4) {
+      res.status(400).json({ error: 'Enter a valid Accession Number (e.g., BQ-000782) or Verification Hash (BIQ-...).' });
+      return;
+    }
+
+    const rows = await db
+      .select({
+        report: reports,
+        order: orders,
+        patient: patients,
+        organization: organizations,
+      })
+      .from(reports)
+      .innerJoin(orders, eq(reports.orderId, orders.id))
+      .innerJoin(patients, eq(orders.patientId, patients.id))
+      .innerJoin(organizations, eq(orders.organizationId, organizations.id))
+      .where(or(eq(orders.accessionNumber, rawQuery), eq(reports.verificationHash, rawQuery)))
+      .limit(1);
+
+    const hit = rows[0];
+    if (!hit || (hit.report.status !== 'Finalized' && hit.report.status !== 'Amended')) {
+      res.json({
+        verified: false,
+        message: 'No finalized signed report matched that Accession Number or Verification Hash.',
+      });
+      return;
+    }
+
+    res.json({
+      verified: true,
+      record: {
+        orderId: hit.order.id,
+        accessionNumber: hit.order.accessionNumber,
+        verificationHash: hit.report.verificationHash,
+        studyDescription: hit.order.studyDescription,
+        modality: hit.order.modality,
+        patientName: hit.patient.fullName,
+        patientAge: hit.patient.age,
+        patientSex: hit.patient.sex,
+        organizationName: hit.organization.name,
+        reportStatus: hit.report.status,
+        version: hit.report.version,
+        signedByName: hit.report.signedByName,
+        signedByCredentials: hit.report.signedByCredentials,
+        signedAt: hit.report.signedAt,
+        impressionPreview: hit.report.impression,
+      },
+    });
+  } catch (error) {
+    console.error('GET /api/customer/verify failed:', error);
+    res.status(500).json({ error: 'Verification lookup failed' });
+  }
+});
+
+// Customer Support Tickets
+app.get('/api/customer/tickets', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const rows = isCustomerOnlyRole(dbUser)
+      ? await db.select().from(supportTickets).where(eq(supportTickets.userId, dbUser.id)).orderBy(desc(supportTickets.createdAt))
+      : await db.select().from(supportTickets).orderBy(desc(supportTickets.createdAt)).limit(50);
+    res.json({ tickets: rows });
+  } catch (error) {
+    console.error('GET /api/customer/tickets failed:', error);
+    res.status(500).json({ error: 'Failed to load support tickets' });
+  }
+});
+
+app.post('/api/customer/tickets', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const body = req.body ?? {};
+    const subject = String(body.subject ?? '').trim();
+    const message = String(body.message ?? '').trim();
+    const category = String(body.category ?? 'Report Inquiry').trim();
+    const accessionNumber = String(body.accessionNumber ?? '').trim().toUpperCase();
+    const phone = String(body.phone ?? dbUser.phone ?? '').trim();
+
+    if (!subject || !message) {
+      res.status(400).json({ error: 'Subject and detailed message are required.' });
+      return;
+    }
+
+    const ticketCode = `SUP-BIQ-${Math.floor(1000 + Math.random() * 8999)}`;
+    const [created] = await db
+      .insert(supportTickets)
+      .values({
+        ticketCode,
+        userId: dbUser.id,
+        organizationId: dbUser.organizationId,
+        category,
+        subject,
+        message,
+        accessionNumber,
+        phone,
+        status: 'Open',
+      })
+      .returning();
+
+    await db.insert(notifications).values({
+      userId: dbUser.id,
+      organizationId: dbUser.organizationId,
+      type: 'info',
+      title: `Support Ticket Opened — ${ticketCode}`,
+      message: `${category}: ${subject}`,
+    });
+
+    await logAudit(dbUser, 'SUPPORT_TICKET_CREATED', 'support_ticket', ticketCode, `${category} — ${subject}`);
+    res.status(201).json({ ticket: created });
+  } catch (error) {
+    console.error('POST /api/customer/tickets failed:', error);
+    res.status(500).json({ error: 'Failed to submit support request' });
+  }
+});
+
+// Customer Self-Service Profile Update (safe fields only — no role escalation)
+app.patch('/api/customer/profile', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const fullName = String(req.body?.fullName ?? '').trim();
+    const phone = String(req.body?.phone ?? '').trim();
+
+    if (!fullName || fullName.length < 2) {
+      res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(users)
+      .set({
+        fullName,
+        phone,
+      })
+      .where(eq(users.id, dbUser.id))
+      .returning();
+
+    await logAudit(dbUser, 'CUSTOMER_PROFILE_UPDATED', 'user', String(dbUser.id), `Updated profile name/phone`);
+    res.json({ user: updated });
+  } catch (error) {
+    console.error('PATCH /api/customer/profile failed:', error);
+    res.status(500).json({ error: 'Failed to update profile' });
   }
 });
 

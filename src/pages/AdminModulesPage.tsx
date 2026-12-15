@@ -275,6 +275,7 @@ export function AdminModulesPage({ mode, view }: AdminModulesPageProps) {
                             'Report Coordinator',
                             'Billing Operator',
                             'Authorized Report Viewer',
+                            'Customer / Patient',
                           ].map((r) => (
                             <option key={r} value={r}>
                               {r}
