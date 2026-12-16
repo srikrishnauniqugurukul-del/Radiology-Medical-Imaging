@@ -979,9 +979,19 @@ app.post('/api/studies/:studyId/measurements', async (req: AuthRequest, res: Res
 
 app.delete('/api/measurements/:id', async (req: AuthRequest, res: Response) => {
   try {
+    const dbUser = req.dbUser!;
     const id = Number(req.params['id']);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid measurement ID' });
+      return;
+    }
+    const existing = await db.select().from(measurements).where(eq(measurements.id, id)).limit(1);
+    if (!existing[0]) {
+      res.status(404).json({ error: 'Measurement not found' });
+      return;
+    }
+    if (!isAdminUser(dbUser) && !canReport(dbUser) && existing[0].createdByUserId !== dbUser.id) {
+      res.status(403).json({ error: 'Forbidden: Only authorized clinician or creator can delete measurement' });
       return;
     }
     await db.delete(measurements).where(eq(measurements.id, id));
@@ -989,6 +999,202 @@ app.delete('/api/measurements/:id', async (req: AuthRequest, res: Response) => {
   } catch (error) {
     console.error('DELETE /api/measurements/:id failed:', error);
     res.status(500).json({ error: 'Failed to delete measurement' });
+  }
+});
+
+// Update calibrated measurement or annotation (label, color, lock, hidden, coordinates)
+app.patch('/api/measurements/:id', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid measurement ID' });
+      return;
+    }
+    const existing = await db.select().from(measurements).where(eq(measurements.id, id)).limit(1);
+    if (!existing[0]) {
+      res.status(404).json({ error: 'Measurement not found' });
+      return;
+    }
+    if (!isAdminUser(dbUser) && !canReport(dbUser) && existing[0].createdByUserId !== dbUser.id) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const body = req.body ?? {};
+    const updates: Record<string, unknown> = {};
+    if (typeof body.label === 'string') updates.label = body.label.slice(0, 200);
+    if (typeof body.valueDisplay === 'string') updates.valueDisplay = body.valueDisplay.slice(0, 200);
+    if (body.geometry !== undefined) updates.geometryJson = JSON.stringify(body.geometry);
+
+    const [updated] = await db
+      .update(measurements)
+      .set(updates)
+      .where(eq(measurements.id, id))
+      .returning();
+    res.json({ measurement: updated });
+  } catch (error) {
+    console.error('PATCH /api/measurements/:id failed:', error);
+    res.status(500).json({ error: 'Failed to update measurement' });
+  }
+});
+
+// Persist Presentation State, Key Images, & Segmentation Summary inside study metadata
+app.patch('/api/studies/:studyId/viewer-state', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const studyId = Number(req.params['studyId']);
+    if (!Number.isInteger(studyId) || studyId <= 0) {
+      res.status(400).json({ error: 'Invalid studyId' });
+      return;
+    }
+    const studyRows = await db.select().from(studies).where(eq(studies.id, studyId)).limit(1);
+    if (!studyRows[0]) {
+      res.status(404).json({ error: 'Study not found' });
+      return;
+    }
+    const ordRows = await db.select().from(orders).where(eq(orders.id, studyRows[0].orderId)).limit(1);
+    if (!ordRows[0]) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    if (!isAdminUser(dbUser) && !canReport(dbUser) && ordRows[0].organizationId !== dbUser.organizationId) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    let currentMeta: Record<string, unknown> = {};
+    try {
+      currentMeta = JSON.parse(studyRows[0].metadataJson || '{}');
+    } catch {
+      currentMeta = {};
+    }
+
+    const body = req.body ?? {};
+    const nextMeta = {
+      ...currentMeta,
+      ...(Array.isArray(body.keyImages) ? { keyImages: body.keyImages } : {}),
+      ...(body.presentationState && typeof body.presentationState === 'object'
+        ? { presentationState: body.presentationState }
+        : {}),
+      ...(body.segmentationSummary && typeof body.segmentationSummary === 'object'
+        ? { segmentationSummary: body.segmentationSummary }
+        : {}),
+      lastSavedBy: dbUser.fullName,
+      lastSavedAt: new Date().toISOString(),
+    };
+
+    const [updated] = await db
+      .update(studies)
+      .set({ metadataJson: JSON.stringify(nextMeta) })
+      .where(eq(studies.id, studyId))
+      .returning();
+
+    await logAudit(dbUser, 'VIEWER_PRESENTATION_SAVED', 'study', ordRows[0].accessionNumber, 'Saved presentation state / key images');
+    res.json({ study: updated, metadata: nextMeta });
+  } catch (error) {
+    console.error('PATCH /api/studies/:studyId/viewer-state failed:', error);
+    res.status(500).json({ error: 'Failed to save viewer state' });
+  }
+});
+
+// Append calibrated measurements / key images to Draft Report (never auto-finalizes!)
+app.post('/api/studies/:studyId/send-to-report', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    if (!canReport(dbUser) && !isAdminUser(dbUser)) {
+      res.status(403).json({ error: 'Forbidden: Only Radiologist or Admin can send findings to report draft.' });
+      return;
+    }
+    const studyId = Number(req.params['studyId']);
+    if (!Number.isInteger(studyId) || studyId <= 0) {
+      res.status(400).json({ error: 'Invalid studyId' });
+      return;
+    }
+    const studyRows = await db.select().from(studies).where(eq(studies.id, studyId)).limit(1);
+    if (!studyRows[0]) {
+      res.status(404).json({ error: 'Study not found' });
+      return;
+    }
+    const ordRows = await db.select().from(orders).where(eq(orders.id, studyRows[0].orderId)).limit(1);
+    const ord = ordRows[0];
+    if (!ord) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    const existingRows = await db.select().from(reports).where(eq(reports.orderId, ord.id)).limit(1);
+    const existing = existingRows[0];
+    if (existing && (existing.status === 'Finalized' || existing.status === 'Amended')) {
+      res.status(409).json({
+        error: 'Report is already finalized. Open the Reporting Workstation to submit a formal Addendum.',
+      });
+      return;
+    }
+
+    const summaryLines = Array.isArray(req.body?.lines)
+      ? req.body.lines.map((l: unknown) => String(l)).filter(Boolean).slice(0, 40)
+      : [];
+    if (summaryLines.length === 0) {
+      res.status(400).json({ error: 'No measurements or key images selected to append.' });
+      return;
+    }
+
+    const block = `\n\n[Viewer Pro Calibrated Summary]\n${summaryLines.map((l: string) => `• ${l}`).join('\n')}`;
+    let savedReport;
+    if (!existing) {
+      const [inserted] = await db
+        .insert(reports)
+        .values({
+          orderId: ord.id,
+          studyId: studyRows[0].id,
+          status: 'Draft',
+          version: 1,
+          clinicalInfo: ord.clinicalHistory || '',
+          indication: ord.indication || '',
+          technique: `${ord.modality} ${ord.bodyPart} — reviewed in Bongo IQ Viewer Pro.`,
+          findings: block.trim(),
+          impression: '',
+        })
+        .returning();
+      savedReport = inserted;
+    } else {
+      const [updated] = await db
+        .update(reports)
+        .set({
+          findings: `${existing.findings || ''}${block}`.trim(),
+          updatedAt: new Date(),
+        })
+        .where(eq(reports.id, existing.id))
+        .returning();
+      savedReport = updated;
+    }
+
+    await logAudit(dbUser, 'VIEWER_FINDINGS_SENT_TO_DRAFT', 'report', ord.accessionNumber, `Appended ${summaryLines.length} lines to draft`);
+    res.json({ report: savedReport, orderId: ord.id });
+  } catch (error) {
+    console.error('POST /api/studies/:studyId/send-to-report failed:', error);
+    res.status(500).json({ error: 'Failed to append summary to report draft' });
+  }
+});
+
+// Audited Patient Data Export Endpoint (records PNG, Key Image PDF, CSV, SR JSON, SEG JSON, De-identified ZIP, Print)
+app.post('/api/audit-logs/export', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const actionType = String(req.body?.exportType ?? 'EXPORT_GENERIC').slice(0, 60);
+    const accession = String(req.body?.accessionNumber ?? 'LOCAL-SESSION').slice(0, 40);
+    const deidentified = Boolean(req.body?.deidentified);
+    await logAudit(
+      dbUser,
+      `VIEWER_${actionType.toUpperCase()}`,
+      'dicom_export',
+      accession,
+      deidentified ? 'De-identified export (PHI stripped)' : 'Clinical export generated',
+    );
+    res.json({ logged: true });
+  } catch (error) {
+    console.error('POST /api/audit-logs/export failed:', error);
+    res.status(500).json({ error: 'Failed to audit export' });
   }
 });
 

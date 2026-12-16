@@ -1,10 +1,18 @@
 // src/components/DicomViewportCanvas.tsx
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  computeAbc2VolumeMl,
+  computeMidlineShiftMm,
   computeRoiStats,
+  computeStenosisPercent,
+  DEFAULT_IMAGE_SETTINGS,
+  extractCurvedMpr2D,
+  extractObliqueSlice2D,
   extractSlice2D,
   getPlaneGeometry,
   renderSliceToImageData,
+  sampleClosedSpline,
+  type ImageDisplaySettings,
   type PlaneType,
   type ProjectionMode,
   type Volume3D,
@@ -17,17 +25,39 @@ export type DicomTool =
   | 'zoom'
   | 'scroll'
   | 'magnifier'
+  | 'magnifier_adv'
   | 'length'
   | 'angle'
   | 'cobb'
   | 'bidirectional'
+  | 'polyline'
+  | 'perpendicular'
+  | 'parallel'
   | 'rect'
   | 'ellipse'
+  | 'circle'
+  | 'polygon'
   | 'freehand'
+  | 'spline'
   | 'probe'
+  | 'calibrate'
   | 'arrow'
   | 'text'
-  | 'crosshair';
+  | 'marker'
+  | 'draw'
+  | 'landmark'
+  | 'contour'
+  | 'crosshair'
+  | 'cpr_path'
+  | 'measure3d'
+  | 'seg_brush'
+  | 'seg_eraser'
+  | 'seg_grow'
+  | 'midline_shift'
+  | 'evans_index'
+  | 'abc2'
+  | 'stenosis'
+  | 'ctr';
 
 export interface LocalMeasurement {
   id: string;
@@ -35,10 +65,15 @@ export interface LocalMeasurement {
   plane: PlaneType;
   sliceIndex: number;
   toolType: DicomTool;
-  points: { x: number; y: number }[];
+  points: { x: number; y: number; z?: number }[];
   valueDisplay: string;
   units: string;
   label?: string;
+  color?: string;
+  hidden?: boolean;
+  locked?: boolean;
+  selectedForReport?: boolean;
+  roiSamples?: number[];
 }
 
 interface DicomViewportCanvasProps {
@@ -71,6 +106,27 @@ interface DicomViewportCanvasProps {
   compact?: boolean;
   isActive?: boolean;
   onActivate?: () => void;
+  // Optional Pro Extensions (backward compatible with RadiologistWorkstationPage)
+  imageSettings?: ImageDisplaySettings;
+  obliquePitch?: number;
+  obliqueRoll?: number;
+  isCPR?: boolean;
+  cprPath?: { x: number; y: number }[];
+  onUpdateCprPath?: (pts: { x: number; y: number }[]) => void;
+  showReferenceRuler?: boolean;
+  segMask?: Uint8Array | null;
+  segMaskVersion?: number;
+  segColor?: string;
+  segOpacity?: number;
+  segBrushRadius?: number;
+  onPaintSegmentation?: (plane: PlaneType, sliceIndex: number, vx: number, vy: number, erase: boolean) => void;
+  onSeedRegionGrow?: (plane: PlaneType, sliceIndex: number, vx: number, vy: number) => void;
+  onCalibrateSpacing?: (factor: number) => void;
+  fusionVolume?: Volume3D | null;
+  fusionOpacity?: number;
+  fusionOffset?: { x: number; y: number };
+  onDropSeries?: (seriesIndex: number, plane: PlaneType) => void;
+  canvasExportRef?: React.MutableRefObject<HTMLCanvasElement | null>;
 }
 
 export function DicomViewportCanvas({
@@ -103,23 +159,64 @@ export function DicomViewportCanvas({
   compact = false,
   isActive = true,
   onActivate,
+  imageSettings = DEFAULT_IMAGE_SETTINGS,
+  obliquePitch = 0,
+  obliqueRoll = 0,
+  isCPR = false,
+  cprPath = [],
+  onUpdateCprPath,
+  showReferenceRuler = false,
+  segMask = null,
+  segMaskVersion = 0,
+  segColor = '#00D9F5',
+  segOpacity = 0.45,
+  onPaintSegmentation,
+  onSeedRegionGrow,
+  onCalibrateSpacing,
+  fusionVolume = null,
+  fusionOpacity = 0,
+  fusionOffset = { x: 0, y: 0 },
+  onDropSeries,
+  canvasExportRef,
 }: DicomViewportCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const fusionOffscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const segOffscreenRef = useRef<HTMLCanvasElement | null>(null);
 
   const geom = useMemo(() => getPlaneGeometry(volume, plane), [volume, plane]);
-  const sliceData = useMemo(
-    () => extractSlice2D(volume, plane, sliceIndex, projection, slabThickness),
-    [volume, plane, sliceIndex, projection, slabThickness],
-  );
+  const sliceData = useMemo(() => {
+    if (isCPR) {
+      return extractCurvedMpr2D(volume, cprPath);
+    }
+    if (Math.abs(obliquePitch) >= 0.5 || Math.abs(obliqueRoll) >= 0.5) {
+      return extractObliqueSlice2D(volume, plane, sliceIndex, obliquePitch, obliqueRoll);
+    }
+    return extractSlice2D(volume, plane, sliceIndex, projection, slabThickness);
+  }, [volume, plane, sliceIndex, projection, slabThickness, obliquePitch, obliqueRoll, isCPR, cprPath]);
+
+  const fusionSlice = useMemo(() => {
+    if (!fusionVolume || fusionOpacity <= 0.01) return null;
+    return extractSlice2D(fusionVolume, plane, sliceIndex, 'Normal', 1);
+  }, [fusionVolume, fusionOpacity, plane, sliceIndex]);
 
   const [dragging, setDragging] = useState(false);
-  const [dragStart, setDragStart] = useState<{ sx: number; sy: number; ww: number; wl: number; panX: number; panY: number; zoom: number; slice: number } | null>(null);
-  const [draftPoints, setDraftPoints] = useState<{ x: number; y: number }[]>([]);
+  const [dragStart, setDragStart] = useState<{
+    sx: number;
+    sy: number;
+    ww: number;
+    wl: number;
+    panX: number;
+    panY: number;
+    zoom: number;
+    slice: number;
+  } | null>(null);
+  const [draftPoints, setDraftPoints] = useState<{ x: number; y: number; z?: number }[]>([]);
   const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; val: number; sx: number; sy: number } | null>(null);
+  const [measure3dFirst, setMeasure3dFirst] = useState<{ x: number; y: number; z: number } | null>(null);
 
-  // Convert pointer screen coords inside container to DICOM slice voxel coordinates [0..cols, 0..rows]
+  // Convert pointer screen coords inside container to DICOM slice voxel coordinates
   const screenToVoxel = (clientX: number, clientY: number) => {
     const el = containerRef.current;
     if (!el) return { x: 0, y: 0, sx: 0, sy: 0 };
@@ -138,7 +235,6 @@ export function DicomViewportCanvas({
     let dx = sx - cx;
     let dy = sy - cy;
 
-    // Reverse rotation
     const rad = (-rotation * Math.PI) / 180;
     const rx = dx * Math.cos(rad) - dy * Math.sin(rad);
     const ry = dx * Math.sin(rad) + dy * Math.cos(rad);
@@ -150,7 +246,6 @@ export function DicomViewportCanvas({
     return { x: vx, y: vy, sx, sy };
   };
 
-  // Convert DICOM slice voxel coords to canvas pixels for crisp SVG/2D overlays
   const voxelToScreen = (vx: number, vy: number, width: number, height: number) => {
     const baseSize = Math.min(width, height) * 0.88;
     const aspect = sliceData.cols / sliceData.rows;
@@ -170,11 +265,14 @@ export function DicomViewportCanvas({
     };
   };
 
-  // Main render pass onto pure black diagnostic canvas
+  // Main Render Pass
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
+    if (canvasExportRef && isActive) {
+      canvasExportRef.current = canvas;
+    }
 
     const dpr = window.devicePixelRatio || 1;
     const rect = container.getBoundingClientRect();
@@ -192,10 +290,7 @@ export function DicomViewportCanvas({
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, cw, ch);
 
-    // Render raw slice pixels onto offscreen canvas with exact DICOM LUT
-    if (!offscreenRef.current) {
-      offscreenRef.current = document.createElement('canvas');
-    }
+    if (!offscreenRef.current) offscreenRef.current = document.createElement('canvas');
     const off = offscreenRef.current;
     off.width = sliceData.cols;
     off.height = sliceData.rows;
@@ -210,6 +305,7 @@ export function DicomViewportCanvas({
       windowWidth,
       windowCenter,
       invert,
+      imageSettings,
     );
     offCtx.putImageData(imgData, 0, 0);
 
@@ -222,13 +318,119 @@ export function DicomViewportCanvas({
     ctx.translate(cw / 2 + pan.x, ch / 2 + pan.y);
     ctx.rotate((rotation * Math.PI) / 180);
     ctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingEnabled = imageSettings.interpolation;
+    ctx.imageSmoothingQuality = imageSettings.interpolation ? 'high' : 'low';
     ctx.drawImage(off, -drawW / 2, -drawH / 2, drawW, drawH);
+
+    // Secondary / Prior Overlay Fusion with Hot Iron pseudo-color & rigid X/Y offset
+    if (fusionSlice && fusionVolume && fusionOpacity > 0.01) {
+      if (!fusionOffscreenRef.current) fusionOffscreenRef.current = document.createElement('canvas');
+      const fOff = fusionOffscreenRef.current;
+      fOff.width = fusionSlice.cols;
+      fOff.height = fusionSlice.rows;
+      const fCtx = fOff.getContext('2d');
+      if (fCtx) {
+        const fImg = renderSliceToImageData(
+          fCtx,
+          fusionSlice.values,
+          fusionSlice.cols,
+          fusionSlice.rows,
+          fusionVolume.defaultWW,
+          fusionVolume.defaultWL,
+          false,
+          { colorMap: 'hot_iron' },
+        );
+        fCtx.putImageData(fImg, 0, 0);
+        ctx.globalAlpha = fusionOpacity;
+        ctx.drawImage(fOff, -drawW / 2 + fusionOffset.x, -drawH / 2 + fusionOffset.y, drawW, drawH);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // Segmentation Labelmap Overlay
+    if (segMask && !isCPR) {
+      if (!segOffscreenRef.current) segOffscreenRef.current = document.createElement('canvas');
+      const sOff = segOffscreenRef.current;
+      sOff.width = sliceData.cols;
+      sOff.height = sliceData.rows;
+      const sCtx = sOff.getContext('2d');
+      if (sCtx) {
+        const sImg = sCtx.createImageData(sliceData.cols, sliceData.rows);
+        const sBuf = sImg.data;
+        const hex = segColor.replace('#', '');
+        const sr = parseInt(hex.slice(0, 2), 16) || 0;
+        const sg = parseInt(hex.slice(2, 4), 16) || 217;
+        const sb = parseInt(hex.slice(4, 6), 16) || 245;
+        const alpha = Math.round(segOpacity * 255);
+        const { width: W, height: H, depth: D } = volume;
+
+        for (let r = 0; r < sliceData.rows; r++) {
+          for (let c = 0; c < sliceData.cols; c++) {
+            let vIdx = 0;
+            if (plane === 'Axial') vIdx = sliceIndex * W * H + r * W + c;
+            else if (plane === 'Sagittal') vIdx = (D - 1 - r) * W * H + c * W + sliceIndex;
+            else vIdx = (D - 1 - r) * W * H + sliceIndex * W + c;
+
+            if (segMask[vIdx] > 0) {
+              const p = (r * sliceData.cols + c) * 4;
+              sBuf[p] = sr;
+              sBuf[p + 1] = sg;
+              sBuf[p + 2] = sb;
+              sBuf[p + 3] = alpha;
+            }
+          }
+        }
+        sCtx.putImageData(sImg, 0, 0);
+        ctx.drawImage(sOff, -drawW / 2, -drawH / 2, drawW, drawH);
+      }
+    }
     ctx.restore();
 
-    // Linked MPR Crosshair & Reference Lines
-    if (showCrosshair) {
+    // Calibrated 50mm Reference Ruler along bottom-right edge above HUD
+    if (showReferenceRuler && volume.calibrated && !isCPR) {
+      const pxPerMm = drawW / (sliceData.cols * geom.spacingX);
+      const rulerPx = 50 * pxPerMm;
+      const rx = cw - 20;
+      const ry0 = ch / 2 - rulerPx / 2;
+      ctx.save();
+      ctx.strokeStyle = '#00D9F5';
+      ctx.fillStyle = '#00D9F5';
+      ctx.lineWidth = 1.5;
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      ctx.beginPath();
+      ctx.moveTo(rx, ry0);
+      ctx.lineTo(rx, ry0 + rulerPx);
+      for (let t = 0; t <= 5; t++) {
+        const ty = ry0 + (t / 5) * rulerPx;
+        ctx.moveTo(rx - (t % 5 === 0 ? 8 : 5), ty);
+        ctx.lineTo(rx, ty);
+      }
+      ctx.stroke();
+      ctx.fillText('50 mm', rx - 42, ry0 - 6);
+      ctx.restore();
+    }
+
+    // CPR Centerline Overlay on Axial View
+    if (!isCPR && plane === 'Axial' && cprPath.length > 0 && activeTool === 'cpr_path') {
+      const sPts = cprPath.map((p) => voxelToScreen(p.x, p.y, cw, ch));
+      ctx.save();
+      ctx.strokeStyle = '#FFAA00';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      sPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.stroke();
+      sPts.forEach((p) => {
+        ctx.fillStyle = '#00D9F5';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    // Linked MPR Crosshair
+    if (showCrosshair && !isCPR) {
       let cxV = crosshairVoxel.x;
       let cyV = crosshairVoxel.y;
       if (plane === 'Sagittal') {
@@ -252,157 +454,221 @@ export function DicomViewportCanvas({
       ctx.restore();
     }
 
-    // Draw saved + active draft calibrated measurements on this plane & slice
-    const drawMeasurementShape = (
+    // Render all calibrated measurements & annotations
+    const drawShape = (
       tool: DicomTool,
       pts: { x: number; y: number }[],
       label: string,
       color: string,
     ) => {
       if (pts.length === 0) return;
-      const screenPts = pts.map((p) => voxelToScreen(p.x, p.y, cw, ch));
+      const sPts = pts.map((p) => voxelToScreen(p.x, p.y, cw, ch));
       ctx.save();
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.7;
       ctx.font = '600 11px "JetBrains Mono", monospace';
 
-      if (tool === 'length' || tool === 'arrow' || tool === 'bidirectional') {
-        if (screenPts.length >= 2) {
-          ctx.beginPath();
-          ctx.moveTo(screenPts[0].x, screenPts[0].y);
-          ctx.lineTo(screenPts[1].x, screenPts[1].y);
-          ctx.stroke();
-          // Endpoints
-          for (const p of screenPts.slice(0, 2)) {
-            ctx.beginPath();
-            ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
-            ctx.fill();
-          }
-          if (tool === 'bidirectional') {
-            const mx = (screenPts[0].x + screenPts[1].x) / 2;
-            const my = (screenPts[0].y + screenPts[1].y) / 2;
-            const dx = (screenPts[1].x - screenPts[0].x) * 0.35;
-            const dy = (screenPts[1].y - screenPts[0].y) * 0.35;
-            ctx.beginPath();
-            ctx.moveTo(mx - dy, my + dx);
-            ctx.lineTo(mx + dy, my - dx);
-            ctx.stroke();
-          }
-          if (label) {
-            const lx = screenPts[1].x + 8;
-            const ly = screenPts[1].y - 6;
-            ctx.fillStyle = 'rgba(3, 21, 34, 0.85)';
-            const tw = ctx.measureText(label).width;
-            ctx.fillRect(lx - 3, ly - 11, tw + 6, 15);
-            ctx.fillStyle = color;
-            ctx.fillText(label, lx, ly);
-          }
-        }
-      } else if (tool === 'angle' || tool === 'cobb') {
+      const drawLabelTag = (tx: number, ty: number, txt: string) => {
+        if (!txt) return;
+        ctx.fillStyle = 'rgba(3, 21, 34, 0.88)';
+        const tw = ctx.measureText(txt).width;
+        ctx.fillRect(tx - 3, ty - 11, tw + 8, 15);
+        ctx.fillStyle = color;
+        ctx.fillText(txt, tx + 1, ty);
+      };
+
+      if (['length', 'calibrate', 'measure3d'].includes(tool) && sPts.length >= 2) {
         ctx.beginPath();
-        screenPts.forEach((p, i) => {
-          if (i === 0) ctx.moveTo(p.x, p.y);
-          else ctx.lineTo(p.x, p.y);
-        });
+        ctx.moveTo(sPts[0].x, sPts[0].y);
+        ctx.lineTo(sPts[1].x, sPts[1].y);
         ctx.stroke();
-        for (const p of screenPts) {
+        for (const p of sPts.slice(0, 2)) {
+          ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2); ctx.fill();
+        }
+        drawLabelTag(sPts[1].x + 8, sPts[1].y - 6, label);
+      } else if (tool === 'arrow' && sPts.length >= 2) {
+        const p0 = sPts[0], p1 = sPts[1];
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+        // Arrowhead at p1
+        const ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+        const head = 10;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p1.x - head * Math.cos(ang - 0.4), p1.y - head * Math.sin(ang - 0.4));
+        ctx.lineTo(p1.x - head * Math.cos(ang + 0.4), p1.y - head * Math.sin(ang + 0.4));
+        ctx.closePath();
+        ctx.fill();
+        drawLabelTag(p0.x + 6, p0.y - 6, label);
+      } else if (tool === 'bidirectional' && sPts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(sPts[0].x, sPts[0].y);
+        ctx.lineTo(sPts[1].x, sPts[1].y);
+        const mx = (sPts[0].x + sPts[1].x) / 2;
+        const my = (sPts[0].y + sPts[1].y) / 2;
+        const dx = (sPts[1].x - sPts[0].x) * 0.35;
+        const dy = (sPts[1].y - sPts[0].y) * 0.35;
+        ctx.moveTo(mx - dy, my + dx);
+        ctx.lineTo(mx + dy, my - dx);
+        ctx.stroke();
+        drawLabelTag(sPts[1].x + 8, sPts[1].y - 6, label);
+      } else if (tool === 'perpendicular' && sPts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(sPts[0].x, sPts[0].y);
+        ctx.lineTo(sPts[1].x, sPts[1].y);
+        ctx.stroke();
+        if (sPts.length >= 3) {
+          // Project p2 onto segment p0-p1
+          const vx = sPts[1].x - sPts[0].x, vy = sPts[1].y - sPts[0].y;
+          const len2 = vx * vx + vy * vy || 1;
+          const t = ((sPts[2].x - sPts[0].x) * vx + (sPts[2].y - sPts[0].y) * vy) / len2;
+          const projX = sPts[0].x + t * vx;
+          const projY = sPts[0].y + t * vy;
+          ctx.setLineDash([4, 3]);
           ctx.beginPath();
-          ctx.arc(p.x, p.y, 3, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.moveTo(sPts[2].x, sPts[2].y);
+          ctx.lineTo(projX, projY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          drawLabelTag(sPts[2].x + 6, sPts[2].y - 6, label);
         }
-        if (label && screenPts.length >= 2) {
-          const anchor = screenPts[1];
-          ctx.fillStyle = 'rgba(3, 21, 34, 0.85)';
-          const tw = ctx.measureText(label).width;
-          ctx.fillRect(anchor.x + 6, anchor.y - 14, tw + 6, 15);
-          ctx.fillStyle = color;
-          ctx.fillText(label, anchor.x + 9, anchor.y - 3);
+      } else if ((tool === 'parallel' || tool === 'evans_index' || tool === 'stenosis' || tool === 'ctr') && sPts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(sPts[0].x, sPts[0].y);
+        ctx.lineTo(sPts[1].x, sPts[1].y);
+        if (sPts.length >= 4) {
+          ctx.moveTo(sPts[2].x, sPts[2].y);
+          ctx.lineTo(sPts[3].x, sPts[3].y);
+        } else if (sPts.length === 3 && tool === 'parallel') {
+          const dx = sPts[1].x - sPts[0].x;
+          const dy = sPts[1].y - sPts[0].y;
+          ctx.moveTo(sPts[2].x - dx / 2, sPts[2].y - dy / 2);
+          ctx.lineTo(sPts[2].x + dx / 2, sPts[2].y + dy / 2);
         }
-      } else if (tool === 'rect' && screenPts.length >= 2) {
-        const x = Math.min(screenPts[0].x, screenPts[1].x);
-        const y = Math.min(screenPts[0].y, screenPts[1].y);
-        const w = Math.abs(screenPts[1].x - screenPts[0].x);
-        const h = Math.abs(screenPts[1].y - screenPts[0].y);
+        ctx.stroke();
+        sPts.forEach((p) => {
+          ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2); ctx.fill();
+        });
+        const anchor = sPts[sPts.length - 1];
+        drawLabelTag(anchor.x + 8, anchor.y - 6, label);
+      } else if (tool === 'midline_shift' && sPts.length >= 2) {
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sPts[0].x, sPts[0].y);
+        ctx.lineTo(sPts[1].x, sPts[1].y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (sPts.length >= 3) {
+          const vx = sPts[1].x - sPts[0].x, vy = sPts[1].y - sPts[0].y;
+          const len2 = vx * vx + vy * vy || 1;
+          const t = ((sPts[2].x - sPts[0].x) * vx + (sPts[2].y - sPts[0].y) * vy) / len2;
+          ctx.strokeStyle = '#FFAA00';
+          ctx.beginPath();
+          ctx.moveTo(sPts[2].x, sPts[2].y);
+          ctx.lineTo(sPts[0].x + t * vx, sPts[0].y + t * vy);
+          ctx.stroke();
+          drawLabelTag(sPts[2].x + 8, sPts[2].y - 6, label);
+        }
+      } else if (tool === 'abc2' && sPts.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(sPts[0].x, sPts[0].y);
+        ctx.lineTo(sPts[1].x, sPts[1].y);
+        if (sPts.length >= 4) {
+          ctx.moveTo(sPts[2].x, sPts[2].y);
+          ctx.lineTo(sPts[3].x, sPts[3].y);
+        }
+        ctx.stroke();
+        const anchor = sPts[sPts.length - 1];
+        drawLabelTag(anchor.x + 8, anchor.y - 6, label);
+      } else if (tool === 'angle' || tool === 'cobb' || tool === 'polyline' || tool === 'draw' || tool === 'cpr_path') {
+        ctx.beginPath();
+        sPts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+        ctx.stroke();
+        if (tool !== 'draw') {
+          for (const p of sPts) {
+            ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        if (label && sPts.length >= 2) {
+          const anchor = tool === 'polyline' ? sPts[sPts.length - 1] : sPts[1];
+          drawLabelTag(anchor.x + 8, anchor.y - 6, label);
+        }
+      } else if (tool === 'rect' && sPts.length >= 2) {
+        const x = Math.min(sPts[0].x, sPts[1].x);
+        const y = Math.min(sPts[0].y, sPts[1].y);
+        const w = Math.abs(sPts[1].x - sPts[0].x);
+        const h = Math.abs(sPts[1].y - sPts[0].y);
         ctx.strokeRect(x, y, w, h);
         ctx.fillStyle = 'rgba(0, 217, 245, 0.08)';
         ctx.fillRect(x, y, w, h);
-        if (label) {
-          ctx.fillStyle = 'rgba(3, 21, 34, 0.88)';
-          const tw = ctx.measureText(label).width;
-          ctx.fillRect(x, y - 16, tw + 8, 15);
-          ctx.fillStyle = color;
-          ctx.fillText(label, x + 4, y - 5);
-        }
-      } else if (tool === 'ellipse' && screenPts.length >= 2) {
-        const cx = (screenPts[0].x + screenPts[1].x) / 2;
-        const cy = (screenPts[0].y + screenPts[1].y) / 2;
-        const rx = Math.max(2, Math.abs(screenPts[1].x - screenPts[0].x) / 2);
-        const ry = Math.max(2, Math.abs(screenPts[1].y - screenPts[0].y) / 2);
+        drawLabelTag(x, y - 5, label);
+      } else if (tool === 'ellipse' && sPts.length >= 2) {
+        const cx = (sPts[0].x + sPts[1].x) / 2;
+        const cy = (sPts[0].y + sPts[1].y) / 2;
+        const rx = Math.max(2, Math.abs(sPts[1].x - sPts[0].x) / 2);
+        const ry = Math.max(2, Math.abs(sPts[1].y - sPts[0].y) / 2);
         ctx.beginPath();
         ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
         ctx.stroke();
         ctx.fillStyle = 'rgba(0, 217, 245, 0.08)';
         ctx.fill();
-        if (label) {
-          ctx.fillStyle = 'rgba(3, 21, 34, 0.88)';
-          const tw = ctx.measureText(label).width;
-          ctx.fillRect(cx - tw / 2 - 4, cy - ry - 18, tw + 8, 15);
-          ctx.fillStyle = color;
-          ctx.fillText(label, cx - tw / 2, cy - ry - 7);
-        }
-      } else if (tool === 'freehand' && screenPts.length >= 2) {
+        drawLabelTag(cx - 25, cy - ry - 6, label);
+      } else if (tool === 'circle' && sPts.length >= 2) {
+        const r = Math.max(3, Math.hypot(sPts[1].x - sPts[0].x, sPts[1].y - sPts[0].y));
         ctx.beginPath();
-        screenPts.forEach((p, idx) => {
-          if (idx === 0) ctx.moveTo(p.x, p.y);
-          else ctx.lineTo(p.x, p.y);
-        });
-        ctx.closePath();
+        ctx.arc(sPts[0].x, sPts[0].y, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(0, 217, 245, 0.08)';
+        ctx.fill();
+        drawLabelTag(sPts[0].x - 20, sPts[0].y - r - 6, label);
+      } else if (['freehand', 'polygon', 'spline', 'contour'].includes(tool) && sPts.length >= 2) {
+        const renderPts = tool === 'spline' && sPts.length >= 3 ? sampleClosedSpline(sPts, 6) : sPts;
+        ctx.beginPath();
+        renderPts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+        if (tool !== 'contour' || sPts.length >= 4) ctx.closePath();
         ctx.stroke();
         ctx.fillStyle = 'rgba(255, 170, 0, 0.1)';
         ctx.fill();
-        if (label) {
-          const p0 = screenPts[0];
-          ctx.fillStyle = 'rgba(3, 21, 34, 0.88)';
-          const tw = ctx.measureText(label).width;
-          ctx.fillRect(p0.x, p0.y - 16, tw + 8, 15);
-          ctx.fillStyle = color;
-          ctx.fillText(label, p0.x + 4, p0.y - 5);
-        }
-      } else if (tool === 'probe' || tool === 'text') {
-        const p = screenPts[0];
+        drawLabelTag(sPts[0].x, sPts[0].y - 5, label);
+      } else if (['probe', 'text', 'marker', 'landmark'].includes(tool)) {
+        const p = sPts[0];
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
-        ctx.stroke();
-        if (label) {
-          ctx.fillStyle = 'rgba(3, 21, 34, 0.88)';
-          const tw = ctx.measureText(label).width;
-          ctx.fillRect(p.x + 8, p.y - 12, tw + 8, 15);
-          ctx.fillStyle = color;
-          ctx.fillText(label, p.x + 12, p.y - 1);
+        if (tool === 'marker' || tool === 'landmark') {
+          ctx.moveTo(p.x - 6, p.y); ctx.lineTo(p.x + 6, p.y);
+          ctx.moveTo(p.x, p.y - 6); ctx.lineTo(p.x, p.y + 6);
+          ctx.stroke();
+          ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI * 2); ctx.stroke();
+        } else {
+          ctx.arc(p.x, p.y, 4, 0, Math.PI * 2); ctx.stroke();
         }
+        drawLabelTag(p.x + 10, p.y - 2, label);
       }
       ctx.restore();
     };
 
     measurements
-      .filter((m) => m.plane === plane && m.sliceIndex === sliceIndex)
-      .forEach((m) => drawMeasurementShape(m.toolType, m.points, m.valueDisplay, '#FFAA00'));
+      .filter((m) => !m.hidden && m.plane === plane && m.sliceIndex === sliceIndex)
+      .forEach((m) => drawShape(m.toolType, m.points, m.label || m.valueDisplay, m.color || '#FFAA00'));
 
     if (draftPoints.length > 0) {
-      drawMeasurementShape(activeTool, draftPoints, '', '#00D9F5');
+      drawShape(activeTool, draftPoints, '', '#00D9F5');
     }
 
-    // Magnifier glass lens
-    if (activeTool === 'magnifier' && hoverInfo) {
-      const magR = 54;
+    // Standard (2x) & Advanced (4x Crisp) Magnifier Lens
+    if ((activeTool === 'magnifier' || activeTool === 'magnifier_adv') && hoverInfo) {
+      const isAdv = activeTool === 'magnifier_adv';
+      const magR = isAdv ? 68 : 54;
+      const srcSize = isAdv ? 14 : 26;
       ctx.save();
       ctx.beginPath();
       ctx.arc(hoverInfo.sx, hoverInfo.sy, magR, 0, Math.PI * 2);
       ctx.clip();
       ctx.fillStyle = '#000';
       ctx.fillRect(hoverInfo.sx - magR, hoverInfo.sy - magR, magR * 2, magR * 2);
-      const srcSize = 24;
+      ctx.imageSmoothingEnabled = !isAdv;
       ctx.drawImage(
         off,
         hoverInfo.x - srcSize / 2,
@@ -417,12 +683,20 @@ export function DicomViewportCanvas({
       ctx.restore();
       ctx.beginPath();
       ctx.arc(hoverInfo.sx, hoverInfo.sy, magR, 0, Math.PI * 2);
-      ctx.strokeStyle = '#00D9F5';
+      ctx.strokeStyle = isAdv ? '#FFAA00' : '#00D9F5';
       ctx.lineWidth = 2;
       ctx.stroke();
     }
   }, [
     sliceData,
+    fusionSlice,
+    fusionVolume,
+    fusionOpacity,
+    fusionOffset,
+    segMask,
+    segMaskVersion,
+    segColor,
+    segOpacity,
     windowWidth,
     windowCenter,
     zoom,
@@ -431,6 +705,7 @@ export function DicomViewportCanvas({
     rotation,
     flipH,
     flipV,
+    imageSettings,
     showCrosshair,
     crosshairVoxel,
     measurements,
@@ -439,17 +714,21 @@ export function DicomViewportCanvas({
     hoverInfo,
     plane,
     sliceIndex,
-    volume.depth,
+    volume,
+    geom.spacingX,
+    showReferenceRuler,
+    isCPR,
+    cprPath,
+    isActive,
+    canvasExportRef,
   ]);
 
-  const finalizeMeasurement = (pts: { x: number; y: number }[], tool: DicomTool) => {
+  const finalizeMeasurement = (pts: { x: number; y: number; z?: number }[], tool: DicomTool) => {
     const calTag = volume.calibrated ? '' : ' (uncal)';
     const unitIntensity = volume.isCT ? 'HU' : 'SI';
 
     if (tool === 'length' && pts.length >= 2) {
-      const dx = (pts[1].x - pts[0].x) * geom.spacingX;
-      const dy = (pts[1].y - pts[0].y) * geom.spacingY;
-      const dist = Math.hypot(dx, dy);
+      const dist = Math.hypot((pts[1].x - pts[0].x) * geom.spacingX, (pts[1].y - pts[0].y) * geom.spacingY);
       onAddMeasurement({
         id: `m-${Date.now()}`,
         plane,
@@ -459,10 +738,18 @@ export function DicomViewportCanvas({
         valueDisplay: `${dist.toFixed(1)} mm${calTag}`,
         units: 'mm',
       });
+    } else if (tool === 'calibrate' && pts.length >= 2) {
+      const pxDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const currentMm = Math.hypot((pts[1].x - pts[0].x) * geom.spacingX, (pts[1].y - pts[0].y) * geom.spacingY);
+      if (pxDist > 2) {
+        const known = window.prompt(`Measured ${currentMm.toFixed(1)} mm. Enter true physical distance (mm) to recalibrate spacing:`, currentMm.toFixed(1));
+        const parsedMm = known ? parseFloat(known) : NaN;
+        if (Number.isFinite(parsedMm) && parsedMm > 0) {
+          onCalibrateSpacing?.(parsedMm / currentMm);
+        }
+      }
     } else if (tool === 'bidirectional' && pts.length >= 2) {
-      const dx = (pts[1].x - pts[0].x) * geom.spacingX;
-      const dy = (pts[1].y - pts[0].y) * geom.spacingY;
-      const major = Math.hypot(dx, dy);
+      const major = Math.hypot((pts[1].x - pts[0].x) * geom.spacingX, (pts[1].y - pts[0].y) * geom.spacingY);
       const minor = major * 0.7;
       onAddMeasurement({
         id: `m-${Date.now()}`,
@@ -472,6 +759,112 @@ export function DicomViewportCanvas({
         points: pts.slice(0, 2),
         valueDisplay: `${major.toFixed(1)} × ${minor.toFixed(1)} mm${calTag}`,
         units: 'mm',
+      });
+    } else if (tool === 'polyline' && pts.length >= 2) {
+      let total = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        total += Math.hypot((pts[i + 1].x - pts[i].x) * geom.spacingX, (pts[i + 1].y - pts[i].y) * geom.spacingY);
+      }
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'polyline',
+        points: pts,
+        valueDisplay: `${total.toFixed(1)} mm${calTag}`,
+        units: 'mm',
+      });
+    } else if (tool === 'perpendicular' && pts.length >= 3) {
+      const perpMm = computeMidlineShiftMm(pts[0], pts[1], pts[2], geom.spacingX, geom.spacingY);
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'perpendicular',
+        points: pts.slice(0, 3),
+        valueDisplay: `⊥ ${perpMm.toFixed(1)} mm${calTag}`,
+        units: 'mm',
+      });
+    } else if (tool === 'midline_shift' && pts.length >= 3) {
+      const shiftMm = computeMidlineShiftMm(pts[0], pts[1], pts[2], geom.spacingX, geom.spacingY);
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'midline_shift',
+        points: pts.slice(0, 3),
+        valueDisplay: `Midline Shift: ${shiftMm.toFixed(1)} mm${calTag}`,
+        units: 'mm',
+        color: '#FFAA00',
+      });
+    } else if (tool === 'parallel' && pts.length >= 3) {
+      const gapMm = computeMidlineShiftMm(pts[0], pts[1], pts[2], geom.spacingX, geom.spacingY);
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'parallel',
+        points: pts.slice(0, 3),
+        valueDisplay: `Parallel Gap: ${gapMm.toFixed(1)} mm${calTag}`,
+        units: 'mm',
+      });
+    } else if (tool === 'evans_index' && pts.length >= 4) {
+      const d1 = Math.hypot((pts[1].x - pts[0].x) * geom.spacingX, (pts[1].y - pts[0].y) * geom.spacingY);
+      const d2 = Math.hypot((pts[3].x - pts[2].x) * geom.spacingX, (pts[3].y - pts[2].y) * geom.spacingY);
+      const evans = d2 > 0 ? d1 / d2 : 0;
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'evans_index',
+        points: pts.slice(0, 4),
+        valueDisplay: `Evans Index: ${evans.toFixed(2)} (${evans > 0.3 ? '>0.30 Ventriculomegaly' : 'Normal'})`,
+        units: 'ratio',
+        color: evans > 0.3 ? '#F43F5E' : '#34D399',
+      });
+    } else if (tool === 'ctr' && pts.length >= 4) {
+      const d1 = Math.hypot((pts[1].x - pts[0].x) * geom.spacingX, (pts[1].y - pts[0].y) * geom.spacingY);
+      const d2 = Math.hypot((pts[3].x - pts[2].x) * geom.spacingX, (pts[3].y - pts[2].y) * geom.spacingY);
+      const ctr = d2 > 0 ? d1 / d2 : 0;
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'ctr',
+        points: pts.slice(0, 4),
+        valueDisplay: `CTR: ${ctr.toFixed(2)} (${(ctr * 100).toFixed(0)}%)`,
+        units: 'ratio',
+      });
+    } else if (tool === 'stenosis' && pts.length >= 4) {
+      const refMm = Math.hypot((pts[1].x - pts[0].x) * geom.spacingX, (pts[1].y - pts[0].y) * geom.spacingY);
+      const minMm = Math.hypot((pts[3].x - pts[2].x) * geom.spacingX, (pts[3].y - pts[2].y) * geom.spacingY);
+      const pct = computeStenosisPercent(refMm, minMm);
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'stenosis',
+        points: pts.slice(0, 4),
+        valueDisplay: `Stenosis: ${pct.toFixed(0)}% (${minMm.toFixed(1)}/${refMm.toFixed(1)} mm)`,
+        units: '%',
+        color: pct >= 70 ? '#F43F5E' : '#FFAA00',
+      });
+    } else if (tool === 'abc2' && pts.length >= 4) {
+      const aMm = Math.hypot((pts[1].x - pts[0].x) * geom.spacingX, (pts[1].y - pts[0].y) * geom.spacingY);
+      const bMm = Math.hypot((pts[3].x - pts[2].x) * geom.spacingX, (pts[3].y - pts[2].y) * geom.spacingY);
+      const sliceCountStr = window.prompt(`Axes A=${aMm.toFixed(1)}mm, B=${bMm.toFixed(1)}mm. Enter hematoma slice count (each ${geom.sliceThickness.toFixed(1)}mm):`, '4');
+      const slicesN = Math.max(1, parseFloat(sliceCountStr || '4') || 4);
+      const cMm = slicesN * geom.sliceThickness;
+      const volMl = computeAbc2VolumeMl(aMm, bMm, cMm);
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'abc2',
+        points: pts.slice(0, 4),
+        valueDisplay: `ABC/2 Vol: ${volMl.toFixed(1)} mL (${aMm.toFixed(0)}×${bMm.toFixed(0)}×${cMm.toFixed(0)} mm)`,
+        units: 'mL',
+        color: '#F43F5E',
       });
     } else if ((tool === 'angle' || tool === 'cobb') && pts.length >= 3) {
       const v1x = (pts[0].x - pts[1].x) * geom.spacingX;
@@ -490,7 +883,7 @@ export function DicomViewportCanvas({
         valueDisplay: `${tool === 'cobb' ? 'Cobb ' : ''}${deg.toFixed(1)}°`,
         units: 'deg',
       });
-    } else if ((tool === 'rect' || tool === 'ellipse') && pts.length >= 2) {
+    } else if ((tool === 'rect' || tool === 'ellipse' || tool === 'circle') && pts.length >= 2) {
       const stats = computeRoiStats(
         sliceData.values,
         sliceData.cols,
@@ -511,23 +904,40 @@ export function DicomViewportCanvas({
         points: pts.slice(0, 2),
         valueDisplay: `${stats.areaMm2.toFixed(1)} mm² · μ ${stats.mean.toFixed(0)}±${stats.stdDev.toFixed(0)} ${unitIntensity}`,
         units: unitIntensity,
+        roiSamples: stats.samples,
       });
-    } else if (tool === 'freehand' && pts.length >= 4) {
-      // Shoelace polygon area in calibrated mm²
-      let area = 0;
-      for (let i = 0; i < pts.length; i++) {
-        const j = (i + 1) % pts.length;
-        area += pts[i].x * geom.spacingX * (pts[j].y * geom.spacingY) - pts[j].x * geom.spacingX * (pts[i].y * geom.spacingY);
-      }
-      const areaMm2 = Math.abs(area) / 2;
+    } else if (['freehand', 'polygon', 'spline', 'contour'].includes(tool) && pts.length >= 3) {
+      const finalPts = tool === 'spline' ? sampleClosedSpline(pts, 4) : pts;
+      const stats = computeRoiStats(
+        sliceData.values,
+        sliceData.cols,
+        sliceData.rows,
+        0, 0, 0, 0,
+        'polygon',
+        geom.spacingX,
+        geom.spacingY,
+        finalPts,
+      );
       onAddMeasurement({
         id: `m-${Date.now()}`,
         plane,
         sliceIndex,
-        toolType: 'freehand',
+        toolType: tool,
         points: pts,
-        valueDisplay: `ROI ${areaMm2.toFixed(1)} mm²${calTag}`,
+        valueDisplay: `${stats.areaMm2.toFixed(1)} mm² (P:${stats.perimeterMm.toFixed(1)}mm) · μ ${stats.mean.toFixed(0)} ${unitIntensity}`,
         units: 'mm2',
+        roiSamples: stats.samples,
+      });
+    } else if (tool === 'draw' && pts.length >= 2) {
+      onAddMeasurement({
+        id: `m-${Date.now()}`,
+        plane,
+        sliceIndex,
+        toolType: 'draw',
+        points: pts,
+        valueDisplay: 'Freehand Sketch',
+        units: 'note',
+        color: '#00D9F5',
       });
     } else if (tool === 'probe' && pts.length >= 1) {
       const ix = Math.max(0, Math.min(sliceData.cols - 1, Math.round(pts[0].x)));
@@ -543,24 +953,31 @@ export function DicomViewportCanvas({
         units: unitIntensity,
       });
     } else if (tool === 'arrow' && pts.length >= 2) {
+      const note = window.prompt('Arrow Annotation label:', 'Key Finding') || 'Key Finding';
       onAddMeasurement({
         id: `m-${Date.now()}`,
         plane,
         sliceIndex,
         toolType: 'arrow',
         points: pts.slice(0, 2),
-        valueDisplay: 'Key Finding',
+        valueDisplay: note,
+        label: note,
         units: 'note',
+        color: '#00D9F5',
       });
-    } else if (tool === 'text' && pts.length >= 1) {
+    } else if (['text', 'marker', 'landmark'].includes(tool) && pts.length >= 1) {
+      const defaultTxt = tool === 'landmark' ? 'L4 / AC-PC' : tool === 'marker' ? 'Point' : 'Note';
+      const note = window.prompt(`Enter ${tool} label:`, defaultTxt) || defaultTxt;
       onAddMeasurement({
         id: `m-${Date.now()}`,
         plane,
         sliceIndex,
-        toolType: 'text',
+        toolType: tool,
         points: [pts[0]],
-        valueDisplay: 'Annotation',
+        valueDisplay: note,
+        label: note,
         units: 'note',
+        color: '#00D9F5',
       });
     }
   };
@@ -578,12 +995,52 @@ export function DicomViewportCanvas({
       return;
     }
 
-    if (activeTool === 'probe' || activeTool === 'text') {
+    if ((activeTool === 'seg_brush' || activeTool === 'seg_eraser') && onPaintSegmentation) {
+      setDragging(true);
+      onPaintSegmentation(plane, sliceIndex, pos.x, pos.y, activeTool === 'seg_eraser');
+      return;
+    }
+
+    if (activeTool === 'seg_grow' && onSeedRegionGrow) {
+      onSeedRegionGrow(plane, sliceIndex, pos.x, pos.y);
+      return;
+    }
+
+    if (activeTool === 'cpr_path' && onUpdateCprPath) {
+      const next = [...cprPath, { x: pos.x, y: pos.y }];
+      onUpdateCprPath(next);
+      return;
+    }
+
+    if (activeTool === 'measure3d') {
+      if (!measure3dFirst) {
+        setMeasure3dFirst({ x: pos.x, y: pos.y, z: sliceIndex });
+      } else {
+        const dx = (pos.x - measure3dFirst.x) * geom.spacingX;
+        const dy = (pos.y - measure3dFirst.y) * geom.spacingY;
+        const dz = (sliceIndex - measure3dFirst.z) * geom.sliceThickness;
+        const d3 = Math.hypot(dx, dy, dz);
+        onAddMeasurement({
+          id: `m-${Date.now()}`,
+          plane,
+          sliceIndex,
+          toolType: 'measure3d',
+          points: [{ x: measure3dFirst.x, y: measure3dFirst.y }, { x: pos.x, y: pos.y }],
+          valueDisplay: `3D: ${d3.toFixed(1)} mm (Δz=${Math.abs(dz).toFixed(1)}mm)`,
+          units: 'mm',
+          color: '#00D9F5',
+        });
+        setMeasure3dFirst(null);
+      }
+      return;
+    }
+
+    if (['probe', 'text', 'marker', 'landmark'].includes(activeTool)) {
       finalizeMeasurement([{ x: pos.x, y: pos.y }], activeTool);
       return;
     }
 
-    if (activeTool === 'angle' || activeTool === 'cobb') {
+    if (['angle', 'cobb', 'perpendicular', 'parallel', 'midline_shift'].includes(activeTool)) {
       const nextPts = [...draftPoints, { x: pos.x, y: pos.y }];
       if (nextPts.length >= 3) {
         finalizeMeasurement(nextPts, activeTool);
@@ -594,7 +1051,23 @@ export function DicomViewportCanvas({
       return;
     }
 
-    if (['length', 'bidirectional', 'rect', 'ellipse', 'arrow', 'freehand'].includes(activeTool)) {
+    if (['evans_index', 'abc2', 'stenosis', 'ctr'].includes(activeTool)) {
+      const nextPts = [...draftPoints, { x: pos.x, y: pos.y }];
+      if (nextPts.length >= 4) {
+        finalizeMeasurement(nextPts, activeTool);
+        setDraftPoints([]);
+      } else {
+        setDraftPoints(nextPts);
+      }
+      return;
+    }
+
+    if (['polyline', 'polygon', 'spline', 'contour'].includes(activeTool)) {
+      setDraftPoints((prev) => [...prev, { x: pos.x, y: pos.y }]);
+      return;
+    }
+
+    if (['length', 'calibrate', 'bidirectional', 'rect', 'ellipse', 'circle', 'arrow', 'freehand', 'draw'].includes(activeTool)) {
       setDragging(true);
       setDraftPoints([{ x: pos.x, y: pos.y }, { x: pos.x, y: pos.y }]);
       return;
@@ -613,6 +1086,13 @@ export function DicomViewportCanvas({
     });
   };
 
+  const handleDoubleClick = () => {
+    if (['polyline', 'polygon', 'spline', 'contour'].includes(activeTool) && draftPoints.length >= 2) {
+      finalizeMeasurement(draftPoints, activeTool);
+      setDraftPoints([]);
+    }
+  };
+
   const handleMouseMove = (e: React.MouseEvent) => {
     const pos = screenToVoxel(e.clientX, e.clientY);
     const ix = Math.max(0, Math.min(sliceData.cols - 1, Math.round(pos.x)));
@@ -622,11 +1102,16 @@ export function DicomViewportCanvas({
 
     if (!dragging) return;
 
-    if (['length', 'bidirectional', 'rect', 'ellipse', 'arrow'].includes(activeTool)) {
+    if ((activeTool === 'seg_brush' || activeTool === 'seg_eraser') && onPaintSegmentation) {
+      onPaintSegmentation(plane, sliceIndex, pos.x, pos.y, activeTool === 'seg_eraser');
+      return;
+    }
+
+    if (['length', 'calibrate', 'bidirectional', 'rect', 'ellipse', 'circle', 'arrow'].includes(activeTool)) {
       setDraftPoints((prev) => (prev.length > 0 ? [prev[0], { x: pos.x, y: pos.y }] : prev));
       return;
     }
-    if (activeTool === 'freehand') {
+    if (activeTool === 'freehand' || activeTool === 'draw') {
       setDraftPoints((prev) => [...prev, { x: pos.x, y: pos.y }]);
       return;
     }
@@ -640,7 +1125,7 @@ export function DicomViewportCanvas({
     } else if (activeTool === 'pan') {
       onPanChange({ x: dragStart.panX + dx, y: dragStart.panY + dy });
     } else if (activeTool === 'zoom') {
-      onZoomChange(Math.max(0.4, Math.min(5, Number((dragStart.zoom * (1 - dy * 0.005)).toFixed(2)))));
+      onZoomChange(Math.max(0.4, Math.min(8, Number((dragStart.zoom * (1 - dy * 0.005)).toFixed(2)))));
     } else if (activeTool === 'scroll') {
       const deltaSlices = Math.round(dy / 6);
       const next = Math.max(0, Math.min(geom.maxSlice, dragStart.slice + deltaSlices));
@@ -649,7 +1134,7 @@ export function DicomViewportCanvas({
   };
 
   const handleMouseUp = () => {
-    if (dragging && ['length', 'bidirectional', 'rect', 'ellipse', 'arrow', 'freehand'].includes(activeTool)) {
+    if (dragging && ['length', 'calibrate', 'bidirectional', 'rect', 'ellipse', 'circle', 'arrow', 'freehand', 'draw'].includes(activeTool)) {
       finalizeMeasurement(draftPoints, activeTool);
       setDraftPoints([]);
     }
@@ -671,6 +1156,7 @@ export function DicomViewportCanvas({
     <div
       ref={containerRef}
       onMouseDown={handleMouseDown}
+      onDoubleClick={handleDoubleClick}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
       onMouseLeave={() => {
@@ -678,13 +1164,26 @@ export function DicomViewportCanvas({
         handleMouseUp();
       }}
       onWheel={handleWheel}
+      onDragOver={(e) => {
+        if (onDropSeries) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (!onDropSeries) return;
+        const raw = e.dataTransfer.getData('application/x-bongo-series');
+        if (!raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          onDropSeries(parsed.seriesIndex, parsed.plane);
+        } catch {
+          // ignore
+        }
+      }}
       className={`relative w-full h-full bg-black select-none overflow-hidden border ${
-        isActive ? 'border-[#00D9F5]/65' : 'border-slate-800'
+        isActive ? 'border-[#00D9F5]/75' : 'border-slate-800'
       }`}
     >
       <canvas ref={canvasRef} className="w-full h-full block" />
 
-      {/* Derived Orientation Markers (never hardcoded static — derived from plane & DICOM cosines) */}
       {showOverlay && (
         <>
           <div className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 font-mono text-[11px] font-bold text-[#00D9F5]/90">
@@ -700,12 +1199,12 @@ export function DicomViewportCanvas({
             {flipH ? geom.markers.left : geom.markers.right}
           </div>
 
-          {/* Top-Left DICOM Metadata Overlay */}
           <div className="pointer-events-none absolute top-2.5 left-3 font-mono text-[11px] leading-snug text-slate-200/90 space-y-0.5">
             <div className="font-bold text-white">{patientInfo.studyDesc}</div>
             <div>
-              {plane} · {seriesInfo?.seriesDescription || volume.modality}
+              {isCPR ? 'Curved MPR (CPR)' : plane} · {seriesInfo?.seriesDescription || volume.modality}
               {projection !== 'Normal' ? ` · ${projection} (${slabThickness})` : ''}
+              {(Math.abs(obliquePitch) >= 0.5 || Math.abs(obliqueRoll) >= 0.5) ? ` · Oblique (${obliquePitch}°/${obliqueRoll}°)` : ''}
             </div>
             <div className="tabular-nums">
               Se: {seriesInfo?.seriesNumber ?? 1} · Im: {sliceIndex + 1}/{geom.maxSlice + 1}
@@ -716,11 +1215,10 @@ export function DicomViewportCanvas({
               </div>
             )}
             {!compact && seriesInfo?.kvp && (
-              <div className="tabular-nums text-slate-300">kVp: {seriesInfo.kvp} · CT Scale: HU</div>
+              <div className="tabular-nums text-slate-300">kVp: {seriesMetaFallback(seriesInfo)} · CT Scale: HU</div>
             )}
           </div>
 
-          {/* Top-Right Patient Overlay */}
           {!compact && (
             <div className="pointer-events-none absolute top-2.5 right-3 font-mono text-[11px] leading-snug text-slate-200/90 text-right space-y-0.5">
               <div className="font-bold text-white">{patientInfo.name}</div>
@@ -732,10 +1230,12 @@ export function DicomViewportCanvas({
             </div>
           )}
 
-          {/* Bottom-Left Windowing & Calibration */}
           <div className="pointer-events-none absolute bottom-2.5 left-3 font-mono text-[11px] leading-snug text-slate-200/90 tabular-nums space-y-0.5">
             <div>
               W: {windowWidth} · L: {windowCenter} · Zoom: {Math.round(zoom * 100)}%
+              {imageSettings.colorMap !== 'grayscale' ? ` · ${imageSettings.colorMap}` : ''}
+              {imageSettings.edgeEnhance ? ' · Edge+' : ''}
+              {imageSettings.noiseReduce ? ' · Smooth' : ''}
             </div>
             {!compact && (
               <div className="text-slate-400">
@@ -744,13 +1244,18 @@ export function DicomViewportCanvas({
             )}
           </div>
 
-          {/* Bottom-Right Live Pixel Value Readout (CT HU vs MRI SI) */}
           <div className="pointer-events-none absolute bottom-2.5 right-3 font-mono text-[11px] text-right tabular-nums space-y-0.5">
             {hoverInfo && (
               <div className="text-[#FFAA00]">
                 ({Math.round(hoverInfo.x)}, {Math.round(hoverInfo.y)}) · {hoverInfo.val}{' '}
                 {volume.isCT ? 'HU' : 'SI'}
               </div>
+            )}
+            {measure3dFirst && (
+              <div className="text-[#00D9F5]">3D Pt1 set @ Im#{measure3dFirst.z + 1} — Click Pt2</div>
+            )}
+            {['polyline', 'polygon', 'spline', 'contour'].includes(activeTool) && draftPoints.length > 0 && (
+              <div className="text-[#00D9F5]">Click vertices · Double-click to close/finish</div>
             )}
             {!volume.calibrated && (
               <div className="text-red-400 font-semibold">⚠ Calibration Unavailable</div>
@@ -760,4 +1265,8 @@ export function DicomViewportCanvas({
       )}
     </div>
   );
+}
+
+function seriesMetaFallback(info?: { kvp?: number | null }) {
+  return info?.kvp ?? '—';
 }

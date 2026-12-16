@@ -1,149 +1,87 @@
 // src/pages/DicomViewerPage.tsx
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import {
-  ArrowLeft,
-  ArrowUpRight,
-  Bookmark,
-  Circle,
-  Contrast,
-  Crosshair,
-  Eye,
-  EyeOff,
-  FileCode2,
-  FlipHorizontal2,
-  FlipVertical2,
-  Grid2x2,
-  Hand,
-  Info,
-  Layers,
-  Maximize2,
-  MousePointer2,
-  Pause,
-  Pencil,
-  Play,
-  Redo2,
-  RotateCcw,
-  RotateCw,
-  Ruler,
-  Search,
-  SkipBack,
-  SkipForward,
-  Square,
-  SunMedium,
-  Trash2,
-  Type,
-  Undo2,
-  Upload,
-  X,
-  ZoomIn,
-} from 'lucide-react';
-import { BongoLogo } from '../components/BongoLogo';
+import { jsPDF } from 'jspdf';
+import JSZip from 'jszip';
+import { X } from 'lucide-react';
 import {
   DicomViewportCanvas,
   type DicomTool,
   type LocalMeasurement,
 } from '../components/DicomViewportCanvas';
-import { authFetch } from '../lib/firebase';
 import {
+  ViewerRightPanel,
+  type RightAccordionSection,
+} from '../components/viewer/ViewerRightPanel';
+import { ToolRegistryModal } from '../components/viewer/ToolRegistryModal';
+import { ViewerCineBar } from '../components/viewer/ViewerCineBar';
+import { ViewerDropdownToolbar } from '../components/viewer/ViewerDropdownToolbar';
+import { ViewerLeftPanel } from '../components/viewer/ViewerLeftPanel';
+import { ViewerTopBar } from '../components/viewer/ViewerTopBar';
+import { Volume3DViewport } from '../components/viewer/Volume3DViewport';
+import type { CineMode, KeyImageRecord, LayoutMode } from '../components/viewer/types';
+import { useAuth } from '../context/AuthContext';
+import {
+  applyRegionGrowing3D,
+  applyThresholdSegmentation,
   buildVolumeFromParsedDicoms,
+  computeAutoWindow,
+  computeLabelmapStats,
+  DEFAULT_IMAGE_SETTINGS,
+  exportSegmentationJson,
   extractSlice2D,
   getOrBuildVolume,
   getPlaneGeometry,
+  interpolateAxialMaskSlices,
   parseDicomFiles,
   registerUploadedVolume,
-  renderSliceToImageData,
+  type ColorMapId,
+  type ImageDisplaySettings,
+  type LutMode,
   type PlaneType,
   type ProjectionMode,
+  type Render3DPreset,
+  type ShutterShape,
   type Volume3D,
 } from '../lib/dicomEngine';
+import { authFetch } from '../lib/firebase';
+import type { MenuGroup, ViewerToolDefinition } from '../lib/viewerToolRegistry';
 import type { MeasurementRecord, OrderRecord, SeriesRecord } from '../types/bongo';
 
-type LayoutMode = '1x1' | '1x2' | '2x1' | '2x2' | 'mpr3';
-
-const WINDOW_PRESETS = [
-  { label: 'Default', ww: 0, wl: 0 },
-  { label: 'CT Brain', ww: 80, wl: 40 },
-  { label: 'CT Lung', ww: 1500, wl: -600 },
-  { label: 'CT Bone', ww: 2500, wl: 480 },
-  { label: 'CT Soft', ww: 350, wl: 50 },
-  { label: 'MRI T2', ww: 1122, wl: 561 },
-  { label: 'MRI T1', ww: 980, wl: 490 },
-];
-
-// Series Thumbnail rendered directly from the 3D volume (never a static placeholder PNG!)
-function SeriesThumbnail({
-  volume,
-  plane,
-  title,
-  count,
-  active,
-  onClick,
-}: {
-  volume: Volume3D;
-  plane: PlaneType;
-  title: string;
-  count: number;
-  active: boolean;
-  onClick: () => void;
-}) {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-
-  useEffect(() => {
-    const c = ref.current;
-    if (!c) return;
-    const geom = getPlaneGeometry(volume, plane);
-    const mid = Math.floor(geom.maxSlice / 2);
-    const slice = extractSlice2D(volume, plane, mid);
-    c.width = slice.cols;
-    c.height = slice.rows;
-    const ctx = c.getContext('2d');
-    if (!ctx) return;
-    const img = renderSliceToImageData(ctx, slice.values, slice.cols, slice.rows, volume.defaultWW, volume.defaultWL, false);
-    ctx.putImageData(img, 0, 0);
-  }, [volume, plane]);
-
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`w-full rounded-lg overflow-hidden border text-left transition-all ${
-        active ? 'border-[#00D9F5] bg-[#082B40]' : 'border-white/10 bg-[#031522] hover:border-white/30'
-      }`}
-    >
-      <div className="bg-black aspect-square w-full flex items-center justify-center overflow-hidden">
-        <canvas ref={ref} className="w-full h-full object-contain" />
-      </div>
-      <div className="p-2">
-        <div className="text-[11px] font-semibold text-white truncate">{title}</div>
-        <div className="text-[10px] font-mono text-slate-400">
-          {plane} · {count} img
-        </div>
-      </div>
-    </button>
-  );
+interface PriorStudyEntry {
+  order: OrderRecord;
+  study: { id: number; studyInstanceUid: string; volumeProfile: string };
 }
 
 export function DicomViewerPage() {
   const { studyId } = useParams();
   const navigate = useNavigate();
+  const { profile: user } = useAuth();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [loading, setLoading] = useState(true);
+  const [loadProgress, setLoadProgress] = useState<number | null>(25);
+  const [bannerMsg, setBannerMsg] = useState<{ type: 'info' | 'warn' | 'err'; text: string } | null>(null);
+
   const [studyData, setStudyData] = useState<{
     study: { id: number; studyInstanceUid: string; volumeProfile: string; validationNotes: string; metadataJson: string };
     order: OrderRecord;
     patient: { fullName: string; patientCode: string; age: number; sex: string };
     series: SeriesRecord[];
     measurements: MeasurementRecord[];
+    priorStudies?: PriorStudyEntry[];
   } | null>(null);
 
   const [customVolume, setCustomVolume] = useState<Volume3D | null>(null);
+  const [spacingMultiplier, setSpacingMultiplier] = useState(1);
   const [activeSeriesIdx, setActiveSeriesIdx] = useState(0);
   const [activePlane, setActivePlane] = useState<PlaneType>('Axial');
-  const [layout, setLayout] = useState<LayoutMode>('1x1');
+  const [layout, setLayout] = useState<LayoutMode>('mpr3d');
   const [activeTool, setActiveTool] = useState<DicomTool>('wwwl');
+  const [activeTileIdx, setActiveTileIdx] = useState(0);
+  const [tilePlanes, setTilePlanes] = useState<Record<number, PlaneType>>({ 0: 'Axial', 1: 'Sagittal', 2: 'Coronal', 3: 'Axial' });
 
-  // Slice indices per orthogonal plane (synchronized in 3-plane MPR!)
   const [slices, setSlices] = useState<{ Axial: number; Sagittal: number; Coronal: number }>({
     Axial: 32,
     Sagittal: 64,
@@ -161,29 +99,122 @@ export function DicomViewerPage() {
   const [projection, setProjection] = useState<ProjectionMode>('Normal');
   const [slabThickness, setSlabThickness] = useState(5);
   const [showOverlay, setShowOverlay] = useState(true);
-  const [showCrosshair, setShowCrosshair] = useState(false);
+  const [showCrosshair, setShowCrosshair] = useState(true);
   const [crosshairVoxel, setCrosshairVoxel] = useState({ x: 64, y: 64, z: 32 });
+  const [showReferenceRuler, setShowReferenceRuler] = useState(false);
+  const [imageSettings, setImageSettings] = useState<ImageDisplaySettings>(DEFAULT_IMAGE_SETTINGS);
+  const [obliquePitch, setObliquePitch] = useState(0);
+  const [obliqueRoll, setObliqueRoll] = useState(0);
+  const [cprPath, setCprPath] = useState<{ x: number; y: number }[]>([
+    { x: 34, y: 64 },
+    { x: 64, y: 52 },
+    { x: 94, y: 64 },
+  ]);
 
+  // 3D Volume viewport state
+  const [preset3D, setPreset3D] = useState<Render3DPreset>('brain_surface');
+  const [surfaceMode3D, setSurfaceMode3D] = useState(false);
+  const [clipZ3D, setClipZ3D] = useState(100);
+  const [clipX3D, setClipX3D] = useState(100);
+  const [opacity3D, setOpacity3D] = useState(1.0);
+
+  // Segmentation labelmap state
+  const segMaskRef = useRef<Uint8Array | null>(null);
+  const [segMaskVersion, setSegMaskVersion] = useState(0);
+  const [segBrushRadius, setSegBrushRadius] = useState(4);
+  const [segOpacity, setSegOpacity] = useState(0.45);
+  const [segColor, setSegColor] = useState('#00D9F5');
+  const [segThreshMin, setSegThreshMin] = useState(350);
+  const [segThreshMax, setSegThreshMax] = useState(1100);
+  const [segGrowTol, setSegGrowTol] = useState(45);
+
+  // Comparison / Fusion state
+  const [activePrior, setActivePrior] = useState<PriorStudyEntry | null>(null);
+  const [priorMeasurements, setPriorMeasurements] = useState<MeasurementRecord[]>([]);
+  const [syncComparison, setSyncComparison] = useState(true);
+  const [fusionOpacity, setFusionOpacity] = useState(0);
+  const [fusionOffset, setFusionOffset] = useState({ x: 0, y: 0 });
+
+  // Cine state
   const [cinePlaying, setCinePlaying] = useState(false);
+  const [cineMode, setCineMode] = useState<CineMode>('loop');
   const [cineFps, setCineFps] = useState(10);
-  const [showRightPanel, setShowRightPanel] = useState(true);
-  const [showMetadataModal, setShowMetadataModal] = useState(false);
-  const [keyImages, setKeyImages] = useState<string[]>([]);
+  const sweepDirRef = useRef<1 | -1>(1);
 
+  // Panels, Preferences, Modals
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(252);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [rightWidth, setRightWidth] = useState(296);
+  const [openRightSections, setOpenRightSections] = useState<RightAccordionSection[]>(['measurements']);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showMetadataModal, setShowMetadataModal] = useState(false);
+  const [showRegistryModal, setShowRegistryModal] = useState(false);
+  const [externalOpenMenu, setExternalOpenMenu] = useState<MenuGroup | null>(null);
+
+  const [favorites, setFavorites] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('bongo_viewer_favorites');
+      return saved ? JSON.parse(saved) : ['wwwl', 'length', 'ellipse', 'crosshair', 'vr_3d'];
+    } catch {
+      return ['wwwl', 'length', 'ellipse', 'crosshair', 'vr_3d'];
+    }
+  });
+  const [recentTools, setRecentTools] = useState<string[]>([]);
+  const [hiddenGroups, setHiddenGroups] = useState<MenuGroup[]>(() => {
+    try {
+      const saved = localStorage.getItem('bongo_viewer_hidden_menus');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [keyImages, setKeyImages] = useState<KeyImageRecord[]>([]);
   const [localMeasurements, setLocalMeasurements] = useState<LocalMeasurement[]>([]);
   const [redoStack, setRedoStack] = useState<LocalMeasurement[]>([]);
 
+  // Fetch Study + Existing Measurements + Saved Presentation State
   useEffect(() => {
     if (!studyId) return;
     setLoading(true);
+    setLoadProgress(45);
     authFetch(`/api/studies/${studyId}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (!data) return;
+        if (!data) {
+          setBannerMsg({ type: 'err', text: 'Unable to load requested DICOM study or access denied.' });
+          return;
+        }
         setStudyData(data);
+        setLoadProgress(85);
         const vol = getOrBuildVolume(data.study.volumeProfile, data.study.studyInstanceUid);
-        setWw(data.series?.[0]?.windowWidth || vol.defaultWW);
-        setWl(data.series?.[0]?.windowCenter || vol.defaultWL);
+        if (vol.depth <= 2) setLayout('1x1');
+        if (vol.isCT) {
+          setSegThreshMin(30);
+          setSegThreshMax(85);
+          setPreset3D(data.study.volumeProfile.includes('chest') ? 'soft_tissue' : 'bone');
+        } else {
+          setSegThreshMin(520);
+          setSegThreshMax(1100);
+          setPreset3D('brain_surface');
+        }
+
+        let parsedMeta: Record<string, any> = {};
+        try {
+          parsedMeta = JSON.parse(data.study.metadataJson || '{}');
+        } catch {
+          parsedMeta = {};
+        }
+        if (Array.isArray(parsedMeta.keyImages)) setKeyImages(parsedMeta.keyImages);
+
+        const pr = parsedMeta.presentationState;
+        setWw(pr?.ww || data.series?.[0]?.windowWidth || vol.defaultWW);
+        setWl(pr?.wl || data.series?.[0]?.windowCenter || vol.defaultWL);
+        if (pr?.imageSettings) setImageSettings({ ...DEFAULT_IMAGE_SETTINGS, ...pr.imageSettings });
+        if (typeof pr?.invert === 'boolean') setInvert(pr.invert);
+        if (typeof pr?.rotation === 'number') setRotation(pr.rotation);
+
         setSlices({
           Axial: Math.floor(vol.depth / 2),
           Sagittal: Math.floor(vol.width / 2),
@@ -194,13 +225,13 @@ export function DicomViewerPage() {
           y: Math.floor(vol.height / 2),
           z: Math.floor(vol.depth / 2),
         });
+
         const mapped: LocalMeasurement[] = (data.measurements || []).map((m: MeasurementRecord) => {
-          let pts: { x: number; y: number }[] = [];
+          let geomJson: any = {};
           try {
-            const parsed = JSON.parse(m.geometryJson);
-            pts = parsed.points || [];
+            geomJson = JSON.parse(m.geometryJson || '{}');
           } catch {
-            pts = [];
+            geomJson = {};
           }
           return {
             id: `db-${m.id}`,
@@ -208,37 +239,129 @@ export function DicomViewerPage() {
             plane: (m.plane as PlaneType) || 'Axial',
             sliceIndex: m.sliceIndex,
             toolType: m.toolType as DicomTool,
-            points: pts,
+            points: geomJson.points || [],
             valueDisplay: m.valueDisplay,
             units: m.units,
-            label: m.label,
+            label: m.label || undefined,
+            color: geomJson.color,
+            hidden: Boolean(geomJson.hidden),
+            locked: Boolean(geomJson.locked),
+            selectedForReport: geomJson.selectedForReport !== false,
           };
         });
         setLocalMeasurements(mapped);
+        setLoadProgress(100);
       })
-      .catch(console.error)
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        console.error(err);
+        setBannerMsg({ type: 'err', text: 'Failed to retrieve DICOM study from PACS server.' });
+      })
+      .finally(() => {
+        setLoading(false);
+        setTimeout(() => setLoadProgress(null), 500);
+      });
   }, [studyId]);
 
-  const volume: Volume3D | null = useMemo(() => {
+  const baseVolume: Volume3D | null = useMemo(() => {
     if (customVolume) return customVolume;
     if (!studyData) return null;
     return getOrBuildVolume(studyData.study.volumeProfile, studyData.study.studyInstanceUid);
   }, [customVolume, studyData]);
 
-  // Cine Playback Loop
+  const volume: Volume3D | null = useMemo(() => {
+    if (!baseVolume) return null;
+    if (spacingMultiplier === 1) return baseVolume;
+    return {
+      ...baseVolume,
+      pixelSpacingX: baseVolume.pixelSpacingX * spacingMultiplier,
+      pixelSpacingY: baseVolume.pixelSpacingY * spacingMultiplier,
+    };
+  }, [baseVolume, spacingMultiplier]);
+
+  const priorVolume: Volume3D | null = useMemo(() => {
+    if (!activePrior) return null;
+    return getOrBuildVolume(activePrior.study.volumeProfile, activePrior.study.studyInstanceUid);
+  }, [activePrior]);
+
+  // Initialize segmentation Uint8Array lazily matching volume size
+  const ensureSegMask = useCallback((): Uint8Array | null => {
+    if (!volume) return null;
+    const len = volume.width * volume.height * volume.depth;
+    if (!segMaskRef.current || segMaskRef.current.length !== len) {
+      segMaskRef.current = new Uint8Array(len);
+    }
+    return segMaskRef.current;
+  }, [volume]);
+
+  const segStats = useMemo(() => {
+    if (!volume || !segMaskRef.current) {
+      return { voxelCount: 0, volumeMm3: 0, volumeCm3: 0, mean: 0, stdDev: 0, min: 0, max: 0 };
+    }
+    return computeLabelmapStats(volume, segMaskRef.current, 1);
+  }, [volume, segMaskVersion]);
+
+  // Cine Playback Loop (supports Loop / Sweep / Reverse + DICOM FrameTime hint)
   useEffect(() => {
     if (!cinePlaying || !volume) return;
     const geom = getPlaneGeometry(volume, activePlane);
+    const maxS = geom.maxSlice;
+    const intervalMs = Math.round(1000 / Math.max(1, cineFps));
     const timer = window.setInterval(() => {
-      setSlices((prev) => ({
-        ...prev,
-        [activePlane]: (prev[activePlane] + 1) % (geom.maxSlice + 1),
-      }));
-    }, Math.round(1000 / Math.max(1, cineFps)));
+      setSlices((prev) => {
+        const cur = prev[activePlane];
+        let next = cur;
+        if (cineMode === 'loop') {
+          next = (cur + 1) % (maxS + 1);
+        } else if (cineMode === 'reverse') {
+          next = cur - 1 < 0 ? maxS : cur - 1;
+        } else {
+          // Sweep back-and-forth
+          if (cur >= maxS) sweepDirRef.current = -1;
+          else if (cur <= 0) sweepDirRef.current = 1;
+          next = Math.max(0, Math.min(maxS, cur + sweepDirRef.current));
+        }
+        return { ...prev, [activePlane]: next };
+      });
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [cinePlaying, cineFps, activePlane, volume]);
+  }, [cinePlaying, cineFps, cineMode, activePlane, volume]);
 
+  // Dual Monitor BroadcastChannel sync
+  useEffect(() => {
+    if (!studyData || typeof BroadcastChannel === 'undefined') return;
+    const bc = new BroadcastChannel('bongo_viewer_sync');
+    bc.postMessage({
+      type: 'VIEWER_STATE',
+      studyId: studyData.study.id,
+      accession: studyData.order.accessionNumber,
+      plane: activePlane,
+      slice: slices[activePlane],
+      ww,
+      wl,
+    });
+    return () => bc.close();
+  }, [studyData, activePlane, slices, ww, wl]);
+
+  // Audit Export Helper
+  const logExportAudit = useCallback(
+    async (exportType: string, deidentified = false) => {
+      try {
+        await authFetch('/api/audit-logs/export', {
+          method: 'POST',
+          body: JSON.stringify({
+            exportType,
+            accessionNumber: studyData?.order.accessionNumber || 'LOCAL-DICOM',
+            deidentified,
+          }),
+        });
+      } catch {
+        // non-blocking
+      }
+    },
+    [studyData],
+  );
+
+  // Add Measurement + Persist to Cloud SQL
   const handleAddMeasurement = async (m: LocalMeasurement) => {
     setLocalMeasurements((prev) => [m, ...prev]);
     setRedoStack([]);
@@ -251,10 +374,16 @@ export function DicomViewerPage() {
           plane: m.plane,
           sliceIndex: m.sliceIndex,
           toolType: m.toolType,
-          label: m.label || m.toolType,
+          label: m.label || '',
           valueDisplay: m.valueDisplay,
           units: m.units,
-          geometry: { points: m.points },
+          geometry: {
+            points: m.points,
+            color: m.color,
+            hidden: m.hidden,
+            locked: m.locked,
+            selectedForReport: m.selectedForReport !== false,
+          },
         }),
       });
       if (res.ok) {
@@ -263,33 +392,304 @@ export function DicomViewerPage() {
           prev.map((item) => (item.id === m.id ? { ...item, dbId: data.measurement.id } : item)),
         );
       }
-    } catch {
-      // keep local measurement visible
+    } catch (e) {
+      console.error(e);
     }
   };
 
-  const handleDeleteMeasurement = async (m: LocalMeasurement) => {
-    setLocalMeasurements((prev) => prev.filter((item) => item.id !== m.id));
-    if (m.dbId) {
-      await authFetch(`/api/measurements/${m.dbId}`, { method: 'DELETE' }).catch(() => {});
+  const handleUpdateMeasurement = async (id: string, patch: Partial<LocalMeasurement>) => {
+    const target = localMeasurements.find((x) => x.id === id);
+    if (!target) return;
+    const merged = { ...target, ...patch };
+    setLocalMeasurements((prev) => prev.map((x) => (x.id === id ? merged : x)));
+    if (merged.dbId) {
+      await authFetch(`/api/measurements/${merged.dbId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          label: merged.label ?? '',
+          valueDisplay: merged.valueDisplay,
+          geometry: {
+            points: merged.points,
+            color: merged.color,
+            hidden: merged.hidden,
+            locked: merged.locked,
+            selectedForReport: merged.selectedForReport !== false,
+          },
+        }),
+      });
+    }
+  };
+
+  const handleDeleteMeasurement = async (id: string) => {
+    const target = localMeasurements.find((x) => x.id === id);
+    if (!target || target.locked) return;
+    setLocalMeasurements((prev) => prev.filter((x) => x.id !== id));
+    if (target.dbId) {
+      await authFetch(`/api/measurements/${target.dbId}`, { method: 'DELETE' });
     }
   };
 
   const handleUndo = () => {
-    if (localMeasurements.length === 0) return;
-    const [first, ...rest] = localMeasurements;
-    setLocalMeasurements(rest);
+    const first = localMeasurements[0];
+    if (!first || first.locked) return;
     setRedoStack((r) => [first, ...r]);
+    handleDeleteMeasurement(first.id);
   };
 
   const handleRedo = () => {
-    if (redoStack.length === 0) return;
-    const [first, ...rest] = redoStack;
-    setRedoStack(rest);
-    setLocalMeasurements((prev) => [first, ...prev]);
+    const top = redoStack[0];
+    if (!top) return;
+    setRedoStack((r) => r.slice(1));
+    handleAddMeasurement(top);
   };
 
-  const resetViewport = () => {
+  // Paint Segmentation Brush / Eraser on 3D Mask
+  const handlePaintSegmentation = useCallback(
+    (plane: PlaneType, sliceIdx: number, vx: number, vy: number, erase: boolean) => {
+      if (!volume) return;
+      const mask = ensureSegMask();
+      if (!mask) return;
+      const { width: W, height: H, depth: D } = volume;
+      const r = segBrushRadius;
+      const r2 = r * r;
+      const val = erase ? 0 : 1;
+
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (dx * dx + dy * dy > r2) continue;
+          const px = Math.round(vx + dx);
+          const py = Math.round(vy + dy);
+          if (plane === 'Axial') {
+            if (px >= 0 && px < W && py >= 0 && py < H) {
+              mask[sliceIdx * W * H + py * W + px] = val;
+            }
+          } else if (plane === 'Sagittal') {
+            const z = D - 1 - py;
+            if (px >= 0 && px < H && z >= 0 && z < D) {
+              mask[z * W * H + px * W + sliceIdx] = val;
+            }
+          } else {
+            const z = D - 1 - py;
+            if (px >= 0 && px < W && z >= 0 && z < D) {
+              mask[z * W * H + sliceIdx * W + px] = val;
+            }
+          }
+        }
+      }
+      setSegMaskVersion((v) => v + 1);
+    },
+    [volume, ensureSegMask, segBrushRadius],
+  );
+
+  const handleSeedRegionGrow = useCallback(
+    (plane: PlaneType, sliceIdx: number, vx: number, vy: number) => {
+      if (!volume) return;
+      const mask = ensureSegMask();
+      if (!mask) return;
+      let sx = Math.round(vx);
+      let sy = Math.round(vy);
+      let sz = sliceIdx;
+      if (plane === 'Sagittal') {
+        sz = volume.depth - 1 - sy;
+        sy = sx;
+        sx = sliceIdx;
+      } else if (plane === 'Coronal') {
+        sz = volume.depth - 1 - sy;
+        sy = sliceIdx;
+      }
+      const added = applyRegionGrowing3D(volume, mask, sx, sy, sz, segGrowTol, 1);
+      setSegMaskVersion((v) => v + 1);
+      setBannerMsg({ type: 'info', text: `Region Grow segmented ${added.toLocaleString()} connected voxels (±${segGrowTol} tolerance).` });
+    },
+    [volume, ensureSegMask, segGrowTol],
+  );
+
+  // Flag & Persist Key Image / Presentation State
+  const saveViewerState = async (nextKeys: KeyImageRecord[]) => {
+    if (!studyData) return;
+    await authFetch(`/api/studies/${studyData.study.id}/viewer-state`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        keyImages: nextKeys,
+        presentationState: {
+          ww,
+          wl,
+          invert,
+          rotation,
+          flipH,
+          flipV,
+          projection,
+          slabThickness,
+          imageSettings,
+          layout,
+        },
+        segmentationSummary: segStats.voxelCount > 0 ? segStats : undefined,
+      }),
+    });
+  };
+
+  const handleFlagKeyImage = async () => {
+    const caption = window.prompt('Key Image caption:', `${activePlane} Key Finding`) || `${activePlane} Key Finding`;
+    const newItem: KeyImageRecord = {
+      id: `key-${Date.now()}`,
+      plane: activePlane,
+      sliceIndex: slices[activePlane],
+      caption,
+      createdAt: new Date().toISOString(),
+      ww,
+      wl,
+    };
+    const nextKeys = [newItem, ...keyImages];
+    setKeyImages(nextKeys);
+    await saveViewerState(nextKeys);
+    setBannerMsg({ type: 'info', text: `Flagged ${activePlane} Slice #${slices[activePlane] + 1} as Key Image.` });
+  };
+
+  const handleSelectPriorStudy = async (prior: PriorStudyEntry) => {
+    setActivePrior(prior);
+    setLayout('1x2');
+    if (!openRightSections.includes('prior_compare')) {
+      setOpenRightSections((p) => [...p, 'prior_compare']);
+    }
+    const res = await authFetch(`/api/studies/${prior.study.id}`);
+    if (res.ok) {
+      const data = await res.json();
+      setPriorMeasurements(data.measurements || []);
+    }
+    setBannerMsg({ type: 'info', text: `Loaded Prior Study ${prior.order.accessionNumber} in Side-by-Side Comparison.` });
+  };
+
+  // Exports (All Audited!)
+  const handleExportPng = async () => {
+    const c = exportCanvasRef.current;
+    if (!c) return;
+    const url = c.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `BongoIQ_${studyData?.order.accessionNumber || 'DICOM'}_${activePlane}_Im${slices[activePlane] + 1}.png`;
+    a.click();
+    await logExportAudit('EXPORT_PNG');
+    setBannerMsg({ type: 'info', text: 'Diagnostic PNG exported & logged to HIPAA audit trail.' });
+  };
+
+  const handleExportCsv = async () => {
+    const header = ['Plane', 'Slice', 'Tool', 'Value', 'Units', 'Label'].join(',');
+    const rows = localMeasurements.map((m) =>
+      [m.plane, m.sliceIndex + 1, m.toolType, `"${m.valueDisplay}"`, m.units, `"${m.label || ''}"`].join(','),
+    );
+    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `BongoIQ_Measurements_${studyData?.order.accessionNumber || 'Study'}.csv`;
+    a.click();
+    await logExportAudit('EXPORT_CSV');
+    setBannerMsg({ type: 'info', text: 'Measurements CSV exported & logged.' });
+  };
+
+  const handleExportSrJson = async () => {
+    const payload = {
+      schema: 'BongoIQ-DICOM-SR-PR-v1',
+      exportedAt: new Date().toISOString(),
+      accessionNumber: studyData?.order.accessionNumber,
+      modality: volume?.modality,
+      calibrated: volume?.calibrated,
+      pixelSpacingMm: volume ? [volume.pixelSpacingX, volume.pixelSpacingY] : [],
+      presentationState: { ww, wl, invert, rotation, flipH, flipV, imageSettings },
+      keyImages,
+      measurements: localMeasurements.map(({ roiSamples: _drop, ...rest }) => rest),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `BongoIQ_SR_${studyData?.order.accessionNumber || 'Study'}.json`;
+    a.click();
+    await logExportAudit('EXPORT_SR_JSON');
+    setBannerMsg({ type: 'info', text: 'DICOM SR / Presentation State JSON exported & logged.' });
+  };
+
+  const handleExportKeyImagesPdf = async () => {
+    const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+    doc.setFontSize(15);
+    doc.text('Bongo IQ — Viewer Pro Clinical Summary & Key Images', 40, 48);
+    doc.setFontSize(10);
+    doc.text(`Accession: ${studyData?.order.accessionNumber || 'LOCAL'}  |  Study: ${studyData?.order.studyDescription || 'DICOM'}`, 40, 68);
+    doc.text(`Patient: ${studyData?.patient.fullName || 'De-identified'} (${studyData?.patient.patientCode || 'ANON'})`, 40, 84);
+    const canvas = exportCanvasRef.current;
+    if (canvas) {
+      doc.addImage(canvas.toDataURL('image/png'), 'PNG', 40, 104, 280, 220);
+    }
+    let y = 348;
+    doc.setFontSize(11);
+    doc.text('Calibrated Measurements & Key Images:', 40, y);
+    y += 18;
+    doc.setFontSize(9);
+    const lines = [
+      ...keyImages.map((k) => `[KEY] ${k.plane} Im#${k.sliceIndex + 1} — ${k.caption}`),
+      ...localMeasurements.map((m) => `${m.plane} Im#${m.sliceIndex + 1} [${m.toolType}]: ${m.valueDisplay}`),
+    ];
+    (lines.length > 0 ? lines : ['No measurements recorded.']).slice(0, 24).forEach((line) => {
+      doc.text(`• ${line}`, 46, y);
+      y += 14;
+    });
+    doc.save(`BongoIQ_KeyImages_${studyData?.order.accessionNumber || 'Study'}.pdf`);
+    await logExportAudit('EXPORT_KEY_IMAGES_PDF');
+    setBannerMsg({ type: 'info', text: 'Key Image Summary PDF downloaded & logged.' });
+  };
+
+  const handleExportDeidentifiedZip = async () => {
+    const zip = new JSZip();
+    const anonPayload = {
+      schema: 'BongoIQ-Deidentified-Teaching-Export-v1',
+      patientName: 'DE-IDENTIFIED',
+      patientId: 'ANON-STUDY',
+      dob: 'REMOVED',
+      modality: volume?.modality,
+      spacingMm: volume ? [volume.pixelSpacingX, volume.pixelSpacingY, volume.sliceThickness] : [],
+      measurements: localMeasurements.map(({ roiSamples: _drop, ...rest }) => rest),
+      keyImages,
+    };
+    zip.file('deidentified_study_sr.json', JSON.stringify(anonPayload, null, 2));
+    const c = exportCanvasRef.current;
+    if (c) {
+      const b64 = c.toDataURL('image/png').split(',')[1];
+      zip.file('deidentified_key_slice.png', b64, { base64: true });
+    }
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `BongoIQ_Deidentified_Teaching_${Date.now()}.zip`;
+    a.click();
+    await logExportAudit('EXPORT_DEIDENTIFIED_ZIP', true);
+    setBannerMsg({ type: 'info', text: 'De-identified teaching ZIP exported (PHI scrubbed) & audited.' });
+  };
+
+  const handleSendToReportDraft = async (lines: string[]) => {
+    if (!studyData) return;
+    const res = await authFetch(`/api/studies/${studyData.study.id}/send-to-report`, {
+      method: 'POST',
+      body: JSON.stringify({ lines }),
+    });
+    if (res.ok) {
+      setBannerMsg({ type: 'info', text: `Appended ${lines.length} calibrated lines to Radiologist Report Draft (not finalized).` });
+    } else {
+      const err = await res.json().catch(() => ({}));
+      setBannerMsg({ type: 'warn', text: err.error || 'Could not append to report draft.' });
+    }
+  };
+
+  // Fullscreen toggle
+  const toggleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      rootRef.current?.requestFullscreen?.().catch(() => {});
+      setIsFullscreen(true);
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+      setIsFullscreen(false);
+    }
+  }, []);
+
+  // Reset View cleanly
+  const resetView = useCallback(() => {
     if (!volume) return;
     setWw(volume.defaultWW);
     setWl(volume.defaultWL);
@@ -300,46 +700,318 @@ export function DicomViewerPage() {
     setFlipH(false);
     setFlipV(false);
     setProjection('Normal');
-  };
+    setObliquePitch(0);
+    setObliqueRoll(0);
+    setImageSettings(DEFAULT_IMAGE_SETTINGS);
+  }, [volume]);
 
-  const handleDirectDicomDrop = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const res = await parseDicomFiles(Array.from(files));
-    const built = buildVolumeFromParsedDicoms(res.parsed);
-    if (built) {
-      if (studyData?.study.studyInstanceUid) {
-        registerUploadedVolume(studyData.study.studyInstanceUid, built);
+  // Unified Dispatcher for Toolbar Menus & Shortcuts
+  const handleSelectRegistryTool = useCallback(
+    (tool: ViewerToolDefinition) => {
+      setRecentTools((prev) => [tool.id, ...prev.filter((x) => x !== tool.id)].slice(0, 8));
+
+      if (tool.actionToolId) {
+        setActiveTool(tool.actionToolId as DicomTool);
+        if (tool.id.startsWith('seg_') && !openRightSections.includes('segmentation')) {
+          setOpenRightSections((p) => ['segmentation', ...p]);
+        }
+        return;
       }
-      setCustomVolume(built);
-      setWw(built.defaultWW);
-      setWl(built.defaultWL);
-      setSlices({
-        Axial: Math.floor(built.depth / 2),
-        Sagittal: Math.floor(built.width / 2),
-        Coronal: Math.floor(built.height / 2),
-      });
-    }
-  };
 
-  const toggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
+      if (!volume) return;
+      const geom = getPlaneGeometry(volume, activePlane);
+      const curSlice = slices[activePlane];
+
+      switch (tool.id) {
+        case 'zoom_in': setZoom((z) => Math.min(8, Number((z * 1.25).toFixed(2)))); break;
+        case 'zoom_out': setZoom((z) => Math.max(0.4, Number((z * 0.8).toFixed(2)))); break;
+        case 'fit_viewport': setZoom(1.0); setPan({ x: 0, y: 0 }); break;
+        case 'actual_size': setZoom(1.65); setPan({ x: 0, y: 0 }); break;
+        case 'first_slice': setSlices((p) => ({ ...p, [activePlane]: 0 })); break;
+        case 'last_slice': setSlices((p) => ({ ...p, [activePlane]: geom.maxSlice })); break;
+        case 'prev_slice': setSlices((p) => ({ ...p, [activePlane]: Math.max(0, curSlice - 1) })); break;
+        case 'next_slice': setSlices((p) => ({ ...p, [activePlane]: Math.min(geom.maxSlice, curSlice + 1) })); break;
+        case 'jump_slice': {
+          const val = window.prompt(`Jump to slice (1..${geom.maxSlice + 1}):`, String(curSlice + 1));
+          const n = val ? parseInt(val, 10) : NaN;
+          if (Number.isFinite(n)) setSlices((p) => ({ ...p, [activePlane]: Math.max(0, Math.min(geom.maxSlice, n - 1)) }));
+          break;
+        }
+        case 'reset_view': resetView(); break;
+        case 'fullscreen': toggleFullscreen(); break;
+        case 'auto_window': {
+          const s = extractSlice2D(volume, activePlane, curSlice, projection, slabThickness);
+          const opt = computeAutoWindow(s.values, volume.isCT);
+          setWw(opt.ww);
+          setWl(opt.wl);
+          break;
+        }
+        case 'preset_brain': setWw(80); setWl(40); break;
+        case 'preset_stroke': setWw(40); setWl(35); break;
+        case 'preset_bone': setWw(2500); setWl(480); break;
+        case 'preset_lung': setWw(1500); setWl(-600); break;
+        case 'preset_mediastinum': setWw(350); setWl(50); break;
+        case 'preset_soft': setWw(400); setWl(40); break;
+        case 'preset_liver': setWw(150); setWl(30); break;
+        case 'invert': setInvert((v) => !v); break;
+        case 'lut_pipeline': {
+          const order: LutMode[] = ['voi_linear', 'voi_sigmoid', 'presentation'];
+          const next = order[(order.indexOf(imageSettings.lutMode) + 1) % order.length];
+          setImageSettings((s) => ({ ...s, lutMode: next }));
+          break;
+        }
+        case 'colormap': {
+          const maps: ColorMapId[] = ['grayscale', 'hot_iron', 'pet_rainbow', 'viridis', 'bone'];
+          const next = maps[(maps.indexOf(imageSettings.colorMap) + 1) % maps.length];
+          setImageSettings((s) => ({ ...s, colorMap: next }));
+          break;
+        }
+        case 'gamma_bc':
+          setRightCollapsed(false);
+          if (!openRightSections.includes('dicom_info')) setOpenRightSections((p) => ['dicom_info', ...p]);
+          break;
+        case 'rotate_cw': setRotation((r) => (r + 90) % 360); break;
+        case 'rotate_ccw': setRotation((r) => (r + 270) % 360); break;
+        case 'flip_h': setFlipH((v) => !v); break;
+        case 'flip_v': setFlipV((v) => !v); break;
+        case 'shutter': {
+          const shapes: ShutterShape[] = ['none', 'circle', 'rect'];
+          const next = shapes[(shapes.indexOf(imageSettings.shutter) + 1) % shapes.length];
+          setImageSettings((s) => ({ ...s, shutter: next }));
+          break;
+        }
+        case 'overlay': setShowOverlay((v) => !v); break;
+        case 'interpolation': setImageSettings((s) => ({ ...s, interpolation: !s.interpolation })); break;
+        case 'edge_enhance': setImageSettings((s) => ({ ...s, edgeEnhance: !s.edgeEnhance })); break;
+        case 'noise_reduce': setImageSettings((s) => ({ ...s, noiseReduce: !s.noiseReduce })); break;
+        case 'ruler_ref': setShowReferenceRuler((v) => !v); break;
+        case 'key_image': handleFlagKeyImage(); break;
+        case 'save_pr': saveViewerState(keyImages).then(() => setBannerMsg({ type: 'info', text: 'Presentation State saved to Cloud SQL.' })); break;
+        case 'mpr_orthogonal': setLayout('mpr3'); setShowCrosshair(true); break;
+        case 'mpr_oblique':
+          setObliquePitch((p) => (p === 0 ? 15 : 0));
+          setObliqueRoll((r) => (r === 0 ? -10 : 0));
+          setRightCollapsed(false);
+          if (!openRightSections.includes('dicom_info')) setOpenRightSections((p) => ['dicom_info', ...p]);
+          break;
+        case 'mpr_curved': setLayout('1x2'); setActiveTool('cpr_path'); break;
+        case 'proj_mip': setProjection('MIP'); break;
+        case 'proj_minip': setProjection('MinIP'); break;
+        case 'proj_avgip': setProjection('AvgIP'); break;
+        case 'slab_thick': {
+          const nxt = slabThickness >= 15 ? 3 : slabThickness + 4;
+          setSlabThickness(nxt);
+          if (projection === 'Normal') setProjection('MIP');
+          break;
+        }
+        case 'vr_3d': setSurfaceMode3D(false); setLayout('mpr3d'); break;
+        case 'sr_3d': setSurfaceMode3D(true); setLayout('mpr3d'); break;
+        case 'clip_3d': setLayout('mpr3d'); setClipZ3D((z) => (z === 100 ? 70 : 100)); break;
+        case 'seg_threshold':
+        case 'neuro_ventricle_seg':
+          setRightCollapsed(false);
+          if (!openRightSections.includes('segmentation')) setOpenRightSections((p) => ['segmentation', ...p]);
+          break;
+        case 'seg_interpolate': {
+          const mask = ensureSegMask();
+          if (mask) {
+            const added = interpolateAxialMaskSlices(volume, mask, 1);
+            setSegMaskVersion((v) => v + 1);
+            setBannerMsg({ type: 'info', text: `Interpolated ${added} intermediate slice voxels across Z.` });
+          }
+          break;
+        }
+        case 'seg_export': {
+          const mask = ensureSegMask();
+          if (mask) {
+            const payload = exportSegmentationJson(volume, mask);
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `BongoIQ_SEG_${studyData?.order.accessionNumber || 'Vol'}.json`;
+            a.click();
+            logExportAudit('EXPORT_SEG_JSON');
+          }
+          break;
+        }
+        case 'compare_side':
+          if (studyData?.priorStudies && studyData.priorStudies.length > 0) {
+            handleSelectPriorStudy(studyData.priorStudies[0]);
+          } else {
+            setLayout('1x2');
+            setBannerMsg({ type: 'warn', text: 'No prior study linked to this patient; showing dual current viewports.' });
+          }
+          break;
+        case 'compare_sync': setSyncComparison((v) => !v); break;
+        case 'compare_fusion':
+          setRightCollapsed(false);
+          if (!openRightSections.includes('prior_compare')) setOpenRightSections((p) => ['prior_compare', ...p]);
+          setFusionOpacity((o) => (o === 0 ? 0.45 : 0));
+          break;
+        case 'onc_recist':
+          setActiveTool('bidirectional');
+          setRightCollapsed(false);
+          if (!openRightSections.includes('prior_compare')) setOpenRightSections((p) => ['prior_compare', ...p]);
+          break;
+        case 'layout_1x1': setLayout('1x1'); break;
+        case 'layout_1x2': setLayout('1x2'); break;
+        case 'layout_2x1': setLayout('2x1'); break;
+        case 'layout_2x2': setLayout('2x2'); break;
+        case 'layout_2x3': setLayout('2x3'); break;
+        case 'layout_3x3': setLayout('3x3'); break;
+        case 'layout_mpr3': setLayout('mpr3'); setShowCrosshair(true); break;
+        case 'layout_mpr3d': setLayout('mpr3d'); setShowCrosshair(true); break;
+        case 'layout_dual_monitor':
+          if (studyData?.order.id) {
+            window.open(`/workstation/${studyData.order.id}`, 'bongo_reporting_window', 'width=1280,height=860');
+          }
+          break;
+        case 'export_png': handleExportPng(); break;
+        case 'export_key_images': handleExportKeyImagesPdf(); break;
+        case 'export_csv': handleExportCsv(); break;
+        case 'export_sr_json': handleExportSrJson(); break;
+        case 'export_deid': handleExportDeidentifiedZip(); break;
+        case 'export_send_report': {
+          const lines = localMeasurements.map((m) => `${m.plane} Im#${m.sliceIndex + 1} [${m.toolType}]: ${m.valueDisplay}`);
+          if (lines.length > 0) handleSendToReportDraft(lines);
+          else setBannerMsg({ type: 'warn', text: 'Create calibrated measurements first before sending to report draft.' });
+          break;
+        }
+        case 'export_print':
+          logExportAudit('EXPORT_PRINT');
+          window.print();
+          break;
+        default:
+          break;
+      }
+    },
+    [
+      volume,
+      activePlane,
+      slices,
+      projection,
+      slabThickness,
+      imageSettings,
+      openRightSections,
+      keyImages,
+      studyData,
+      localMeasurements,
+      ensureSegMask,
+      logExportAudit,
+      resetView,
+      toggleFullscreen,
+    ],
+  );
+
+  // Global Keyboard Shortcuts (skip when focused on inputs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setCinePlaying((p) => !p);
+        return;
+      }
+      if (!volume) return;
+      const geom = getPlaneGeometry(volume, activePlane);
+      const cur = slices[activePlane];
+
+      switch (e.key.toLowerCase()) {
+        case 'v': setActiveTool('pointer'); break;
+        case 'h': setActiveTool('pan'); break;
+        case 'z': setActiveTool('zoom'); break;
+        case 'w': setActiveTool('wwwl'); break;
+        case 's': setActiveTool('scroll'); break;
+        case 'm': setActiveTool(e.shiftKey ? 'magnifier_adv' : 'magnifier'); break;
+        case 'l': setActiveTool('length'); break;
+        case 'b': setActiveTool('bidirectional'); break;
+        case 'g': setActiveTool('angle'); break;
+        case 'e': setActiveTool('ellipse'); break;
+        case 'p': setActiveTool('probe'); break;
+        case 't': setActiveTool('text'); break;
+        case 'n': setActiveTool('arrow'); break;
+        case 'c': setActiveTool('crosshair'); setShowCrosshair(true); break;
+        case 'i': setInvert((v) => !v); break;
+        case 'o': setShowOverlay((v) => !v); break;
+        case 'r': resetView(); break;
+        case 'k': handleFlagKeyImage(); break;
+        case '3': setLayout('mpr3'); setShowCrosshair(true); break;
+        case '4': setLayout('mpr3d'); setShowCrosshair(true); break;
+        case '[': setRotation((r) => (r + 270) % 360); break;
+        case ']': setRotation((r) => (r + 90) % 360); break;
+        case 'arrowup':
+        case 'arrowleft':
+          e.preventDefault();
+          setSlices((p) => ({ ...p, [activePlane]: Math.max(0, cur - 1) }));
+          break;
+        case 'arrowdown':
+        case 'arrowright':
+          e.preventDefault();
+          setSlices((p) => ({ ...p, [activePlane]: Math.min(geom.maxSlice, cur + 1) }));
+          break;
+        case 'home':
+          setSlices((p) => ({ ...p, [activePlane]: 0 }));
+          break;
+        case 'end':
+          setSlices((p) => ({ ...p, [activePlane]: geom.maxSlice }));
+          break;
+        default:
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [volume, activePlane, slices, resetView]);
+
+  // Local DICOM Part 10 Upload Handler
+  const handleLocalDicomUpload = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setLoadProgress(30);
+    const res = await parseDicomFiles(Array.from(fileList));
+    setLoadProgress(80);
+    const vol = buildVolumeFromParsedDicoms(res.parsed);
+    if (vol) {
+      registerUploadedVolume(vol.id, vol);
+      setCustomVolume(vol);
+      setWw(vol.defaultWW);
+      setWl(vol.defaultWL);
+      setSlices({
+        Axial: Math.floor(vol.depth / 2),
+        Sagittal: Math.floor(vol.width / 2),
+        Coronal: Math.floor(vol.height / 2),
+      });
+      setBannerMsg({
+        type: res.corrupted > 0 || res.mismatchedPatients ? 'warn' : 'info',
+        text: `Loaded ${vol.sourceLabel}${res.duplicates ? ` · ${res.duplicates} dup skipped` : ''}${res.corrupted ? ` · ${res.corrupted} skipped` : ''}`,
+      });
     } else {
-      document.exitFullscreen?.().catch(() => {});
+      setBannerMsg({ type: 'err', text: 'No valid uncompressed DICOM image frames found in selection.' });
     }
+    setLoadProgress(null);
   };
 
   if (loading || !studyData || !volume) {
     return (
-      <div className="h-screen w-screen bg-[#031522] text-white flex flex-col items-center justify-center gap-3">
-        <BongoLogo variant="dark" size="md" />
-        <div className="text-xs text-slate-400 font-mono">Loading calibrated DICOM volume...</div>
+      <div className="min-h-screen bg-[#031522] text-white flex flex-col items-center justify-center p-6">
+        <div className="w-12 h-12 rounded-full border-4 border-[#00D9F5] border-t-transparent animate-spin mb-4" />
+        <p className="font-mono text-sm text-[#00D9F5]">
+          {loading ? 'Loading calibrated 3D DICOM volume…' : 'DICOM Study not found or access restricted.'}
+        </p>
+        {!loading && (
+          <button
+            type="button"
+            onClick={() => navigate(-1)}
+            className="mt-4 px-4 py-2 rounded-lg bg-[#087CF0] text-xs font-semibold"
+          >
+            Go Back
+          </button>
+        )}
       </div>
     );
   }
 
-  const activeGeom = getPlaneGeometry(volume, activePlane);
-  const currentSeries = studyData.series[activeSeriesIdx];
   const patientInfo = {
     name: studyData.patient.fullName,
     id: studyData.patient.patientCode,
@@ -349,672 +1021,464 @@ export function DicomViewerPage() {
     studyDesc: studyData.order.studyDescription,
   };
 
-  const handleCrosshairSync = (next: { x: number; y: number; z: number }) => {
-    setCrosshairVoxel(next);
-    setSlices({ Axial: next.z, Sagittal: next.x, Coronal: next.y });
+  const activeGeom = getPlaneGeometry(volume, activePlane);
+  const activeSliceValues = extractSlice2D(volume, activePlane, slices[activePlane], projection, slabThickness).values;
+
+  const renderTileCanvas = (
+    tileIndex: number,
+    tilePlane: PlaneType,
+    compact = false,
+    overrideSlice?: number,
+    tileVolume: Volume3D = volume,
+    isCprTile = false,
+  ) => {
+    const geom = getPlaneGeometry(tileVolume, tilePlane);
+    const sIdx =
+      overrideSlice !== undefined
+        ? Math.max(0, Math.min(geom.maxSlice, overrideSlice))
+        : Math.max(0, Math.min(geom.maxSlice, slices[tilePlane]));
+    return (
+      <DicomViewportCanvas
+        key={`tile-${tileIndex}-${tilePlane}-${tileVolume.id}-${isCprTile ? 'cpr' : '2d'}`}
+        volume={tileVolume}
+        plane={tilePlane}
+        sliceIndex={sIdx}
+        onSliceChange={(next) => {
+          setActiveTileIdx(tileIndex);
+          setActivePlane(tilePlane);
+          setSlices((prev) => ({ ...prev, [tilePlane]: next }));
+        }}
+        activeTool={activeTool}
+        windowWidth={ww}
+        windowCenter={wl}
+        onWindowChange={(w, l) => {
+          setWw(w);
+          setWl(l);
+        }}
+        zoom={zoom}
+        onZoomChange={setZoom}
+        pan={pan}
+        onPanChange={setPan}
+        invert={invert}
+        rotation={rotation}
+        flipH={flipH}
+        flipV={flipV}
+        projection={projection}
+        slabThickness={slabThickness}
+        showOverlay={showOverlay}
+        showCrosshair={showCrosshair}
+        crosshairVoxel={crosshairVoxel}
+        onCrosshairMove={(next) => {
+          setCrosshairVoxel(next);
+          setSlices({ Axial: next.z, Sagittal: next.x, Coronal: next.y });
+        }}
+        measurements={localMeasurements}
+        onAddMeasurement={handleAddMeasurement}
+        patientInfo={patientInfo}
+        seriesInfo={studyData.series[activeSeriesIdx]}
+        compact={compact}
+        isActive={activeTileIdx === tileIndex}
+        onActivate={() => {
+          setActiveTileIdx(tileIndex);
+          setActivePlane(tilePlane);
+        }}
+        imageSettings={imageSettings}
+        obliquePitch={tileIndex === 0 ? obliquePitch : 0}
+        obliqueRoll={tileIndex === 0 ? obliqueRoll : 0}
+        isCPR={isCprTile}
+        cprPath={cprPath}
+        onUpdateCprPath={setCprPath}
+        showReferenceRuler={showReferenceRuler}
+        segMask={segMaskRef.current}
+        segMaskVersion={segMaskVersion}
+        segColor={segColor}
+        segOpacity={segOpacity}
+        segBrushRadius={segBrushRadius}
+        onPaintSegmentation={handlePaintSegmentation}
+        onSeedRegionGrow={handleSeedRegionGrow}
+        onCalibrateSpacing={(factor) => {
+          setSpacingMultiplier((m) => m * factor);
+          setBannerMsg({ type: 'info', text: `Recalibrated pixel spacing (×${factor.toFixed(3)}).` });
+        }}
+        fusionVolume={tileIndex === 0 ? priorVolume : null}
+        fusionOpacity={tileIndex === 0 ? fusionOpacity : 0}
+        fusionOffset={fusionOffset}
+        onDropSeries={(seriesIdx, droppedPlane) => {
+          setActiveSeriesIdx(seriesIdx);
+          setTilePlanes((p) => ({ ...p, [tileIndex]: droppedPlane }));
+          setActivePlane(droppedPlane);
+        }}
+        canvasExportRef={exportCanvasRef}
+      />
+    );
   };
 
-  const toolButtons: { id: DicomTool; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-    { id: 'pointer', label: 'Pointer', icon: MousePointer2 },
-    { id: 'wwwl', label: 'W/L', icon: SunMedium },
-    { id: 'pan', label: 'Pan', icon: Hand },
-    { id: 'zoom', label: 'Zoom', icon: ZoomIn },
-    { id: 'scroll', label: 'Stack', icon: Layers },
-    { id: 'magnifier', label: 'Mag', icon: Search },
-    { id: 'length', label: 'Length', icon: Ruler },
-    { id: 'angle', label: 'Angle', icon: ArrowUpRight },
-    { id: 'bidirectional', label: 'Bi-Dir', icon: Crosshair },
-    { id: 'rect', label: 'Rect ROI', icon: Square },
-    { id: 'ellipse', label: 'Ellipse', icon: Circle },
-    { id: 'freehand', label: 'Freehand', icon: Pencil },
-    { id: 'probe', label: 'Probe', icon: Contrast },
-    { id: 'text', label: 'Text', icon: Type },
-    { id: 'crosshair', label: 'MPR Link', icon: Grid2x2 },
-  ];
-
-  const keyTag = `${activePlane}#${slices[activePlane] + 1}`;
-  const isKeyImg = keyImages.includes(keyTag);
-
   return (
-    <div className="h-screen w-screen bg-[#031522] text-white flex flex-col overflow-hidden">
-      {/* Top Professional Radiology Toolbar (Dedicated Full-Screen Image-Only Viewer — NO Dashboard/Editor) */}
-      <header className="h-14 px-3 bg-[#061E30] border-b border-white/10 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => navigate(-1)}
-            className="p-1.5 rounded-lg bg-[#082B40] hover:bg-[#0B344D] text-slate-200 transition-colors"
-            title="Return to Worklist"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-          <BongoLogo variant="dark" size="sm" />
-          <div className="hidden xl:block pl-2 border-l border-white/10 leading-tight">
-            <div className="text-xs font-bold text-white font-mono">
-              {studyData.order.accessionNumber} — {studyData.order.studyDescription}
-            </div>
-            <div className="text-[11px] text-slate-400">
-              {studyData.patient.fullName} · {studyData.patient.age} / {studyData.patient.sex}
-            </div>
-          </div>
-        </div>
+    <div
+      ref={rootRef}
+      className="h-screen w-screen bg-[#031522] text-slate-100 flex flex-col overflow-hidden"
+    >
+      {/* Row 1: Top Brand + Modality Strip + Quick Actions */}
+      <ViewerTopBar
+        activeModality={studyData.order.modality}
+        studyDescription={studyData.order.studyDescription}
+        accessionNumber={studyData.order.accessionNumber}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={toggleFullscreen}
+        onOpenLayoutMenu={() => setExternalOpenMenu('Layout')}
+        onOpenRegistryModal={() => setShowRegistryModal(true)}
+        onUploadLocalDicom={handleLocalDicomUpload}
+        userName={user?.fullName || 'Dr. Radiologist'}
+        userRole={user?.role || 'Radiologist'}
+        notificationCount={studyData.order.criticalFinding ? 1 : 0}
+      />
 
-        {/* Core Tool Palette */}
-        <div className="flex items-center gap-0.5 bg-[#031522] p-1 rounded-lg border border-white/10 shrink-0">
-          {toolButtons.map((t) => {
-            const Icon = t.icon;
-            const active = activeTool === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => {
-                  setActiveTool(t.id);
-                  if (t.id === 'crosshair') setShowCrosshair(true);
-                }}
-                title={t.label}
-                className={`px-2 py-1.5 rounded-md flex items-center gap-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                  active ? 'bg-[#087CF0] text-white' : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden 2xl:inline">{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
+      {/* Row 2: Compact Single-Row Dropdown Menu Toolbar */}
+      <ViewerDropdownToolbar
+        activeToolId={activeTool}
+        studyModality={studyData.order.modality}
+        favorites={favorites}
+        recentTools={recentTools}
+        hiddenGroups={hiddenGroups}
+        externalOpenGroup={externalOpenMenu}
+        onExternalOpenHandled={() => setExternalOpenMenu(null)}
+        onToggleFavorite={(toolId) => {
+          setFavorites((prev) => {
+            const next = prev.includes(toolId) ? prev.filter((x) => x !== toolId) : [...prev, toolId];
+            localStorage.setItem('bongo_viewer_favorites', JSON.stringify(next));
+            return next;
+          });
+        }}
+        onToggleGroupVisibility={(g) => {
+          setHiddenGroups((prev) => {
+            const next = prev.includes(g) ? prev.filter((x) => x !== g) : [...prev, g];
+            localStorage.setItem('bongo_viewer_hidden_menus', JSON.stringify(next));
+            return next;
+          });
+        }}
+        onSelectTool={handleSelectRegistryTool}
+        onNavigateHome={() => navigate(-1)}
+      />
 
-        {/* Transforms, Presets, Layout & Actions */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <select
-            aria-label="Window Preset"
-            onChange={(e) => {
-              const p = WINDOW_PRESETS.find((x) => x.label === e.target.value);
-              if (!p) return;
-              if (p.ww === 0) {
-                setWw(volume.defaultWW);
-                setWl(volume.defaultWL);
-              } else {
-                setWw(p.ww);
-                setWl(p.wl);
-              }
-            }}
-            className="bg-[#082B40] border border-white/15 rounded-md px-2 py-1 text-[11px] text-white"
-          >
-            {WINDOW_PRESETS.map((p) => (
-              <option key={p.label} value={p.label}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Viewport Layout"
-            value={layout}
-            onChange={(e) => {
-              const next = e.target.value as LayoutMode;
-              setLayout(next);
-              if (next === 'mpr3') setShowCrosshair(true);
-            }}
-            className="bg-[#082B40] border border-white/15 rounded-md px-2 py-1 text-[11px] text-white"
-          >
-            <option value="1x1">1 × 1</option>
-            <option value="1x2">1 × 2</option>
-            <option value="2x1">2 × 1</option>
-            <option value="2x2">2 × 2</option>
-            <option value="mpr3">3-Plane MPR</option>
-          </select>
-
-          <select
-            aria-label="Slab Projection"
-            value={projection}
-            onChange={(e) => setProjection(e.target.value as ProjectionMode)}
-            className="bg-[#082B40] border border-white/15 rounded-md px-2 py-1 text-[11px] text-white"
-          >
-            <option value="Normal">Slice</option>
-            <option value="MIP">MIP</option>
-            <option value="MinIP">MinIP</option>
-            <option value="AvgIP">AvgIP</option>
-          </select>
-
-          <button type="button" onClick={() => setInvert((v) => !v)} title="Invert Grayscale" className={`p-1.5 rounded-md ${invert ? 'bg-[#087CF0]' : 'bg-[#082B40] hover:bg-[#0B344D]'}`}>
-            <Contrast className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={() => setRotation((r) => (r - 90) % 360)} title="Rotate CCW" className="p-1.5 rounded-md bg-[#082B40] hover:bg-[#0B344D]">
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={() => setRotation((r) => (r + 90) % 360)} title="Rotate CW" className="p-1.5 rounded-md bg-[#082B40] hover:bg-[#0B344D]">
-            <RotateCw className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={() => setFlipH((v) => !v)} title="Flip Horizontal" className={`p-1.5 rounded-md ${flipH ? 'bg-[#087CF0]' : 'bg-[#082B40] hover:bg-[#0B344D]'}`}>
-            <FlipHorizontal2 className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={() => setFlipV((v) => !v)} title="Flip Vertical" className={`p-1.5 rounded-md ${flipV ? 'bg-[#087CF0]' : 'bg-[#082B40] hover:bg-[#0B344D]'}`}>
-            <FlipVertical2 className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={handleUndo} title="Undo Measurement" className="p-1.5 rounded-md bg-[#082B40] hover:bg-[#0B344D]">
-            <Undo2 className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={handleRedo} title="Redo Measurement" className="p-1.5 rounded-md bg-[#082B40] hover:bg-[#0B344D]">
-            <Redo2 className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={() => setShowOverlay((v) => !v)} title="Toggle Metadata Overlay" className="p-1.5 rounded-md bg-[#082B40] hover:bg-[#0B344D]">
-            {showOverlay ? <Eye className="w-3.5 h-3.5 text-[#00D9F5]" /> : <EyeOff className="w-3.5 h-3.5" />}
-          </button>
-          <button type="button" onClick={() => setShowMetadataModal(true)} title="DICOM Metadata Inspector" className="p-1.5 rounded-md bg-[#082B40] hover:bg-[#0B344D]">
-            <FileCode2 className="w-3.5 h-3.5" />
-          </button>
-          <button type="button" onClick={resetViewport} title="Reset Viewport" className="px-2 py-1 rounded-md bg-[#082B40] hover:bg-[#0B344D] text-[11px] font-medium">
-            Reset
-          </button>
-          <button type="button" onClick={toggleFullscreen} title="Full Screen" className="p-1.5 rounded-md bg-[#082B40] hover:bg-[#0B344D]">
-            <Maximize2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowRightPanel((v) => !v)}
-            title="Toggle Measurements & Info Panel"
-            className={`p-1.5 rounded-md ${showRightPanel ? 'bg-[#087CF0]' : 'bg-[#082B40]'}`}
-          >
-            <Info className="w-3.5 h-3.5" />
+      {/* Non-intrusive Status / Calibration Notice Banner */}
+      {bannerMsg && (
+        <div
+          className={`px-3 py-1 text-xs flex items-center justify-between gap-2 shrink-0 border-b ${
+            bannerMsg.type === 'err'
+              ? 'bg-red-950/80 border-red-500/40 text-red-200'
+              : bannerMsg.type === 'warn'
+                ? 'bg-amber-950/80 border-amber-500/40 text-amber-200'
+                : 'bg-[#082B40] border-[#00D9F5]/40 text-[#00D9F5]'
+          }`}
+        >
+          <span>{bannerMsg.text}</span>
+          <button type="button" onClick={() => setBannerMsg(null)} className="hover:text-white">
+            <X className="w-3.5 h-3.5" />
           </button>
         </div>
-      </header>
+      )}
 
-      {/* Main 3-Column Viewer Body */}
+      {/* Main 3-Column Workspace matching Poster */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left: Series Thumbnails & Plane Selector */}
-        <aside className="w-40 bg-[#061E30] border-r border-white/10 p-2.5 flex flex-col gap-2.5 overflow-y-auto shrink-0">
-          <div className="space-y-1">
-            <div className="text-[11px] font-semibold text-slate-400">Acquisition Plane</div>
-            <div className="grid grid-cols-3 gap-1">
-              {(['Axial', 'Sagittal', 'Coronal'] as PlaneType[]).map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => {
-                    setActivePlane(p);
-                    if (layout === 'mpr3') setLayout('1x1');
-                  }}
-                  className={`py-1 rounded text-[10px] font-bold transition-colors ${
-                    activePlane === p && layout !== 'mpr3'
-                      ? 'bg-[#087CF0] text-white'
-                      : 'bg-[#031522] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {p.slice(0, 3)}
-                </button>
-              ))}
+        {/* LEFT PANEL */}
+        <ViewerLeftPanel
+          collapsed={leftCollapsed}
+          onToggleCollapse={() => setLeftCollapsed((v) => !v)}
+          widthPx={leftWidth}
+          onResizeWidth={setLeftWidth}
+          volume={volume}
+          patient={studyData.patient}
+          order={studyData.order}
+          seriesList={studyData.series}
+          activeSeriesIdx={activeSeriesIdx}
+          onSelectSeries={(idx, plane) => {
+            setActiveSeriesIdx(idx);
+            setActivePlane(plane);
+            setTilePlanes((p) => ({ ...p, [activeTileIdx]: plane }));
+            const s = studyData.series[idx];
+            if (s) {
+              setWw(s.windowWidth || volume.defaultWW);
+              setWl(s.windowCenter || volume.defaultWL);
+            }
+          }}
+          priorStudies={studyData.priorStudies || []}
+          activePriorStudyId={activePrior?.study.id ?? null}
+          onSelectPriorStudy={handleSelectPriorStudy}
+          onNavigateStudy={(id) => navigate(`/viewer/${id}`)}
+          onToggle3DLayout={() => setLayout((l) => (l === 'mpr3d' ? '1x1' : 'mpr3d'))}
+          is3DActive={layout === 'mpr3d'}
+        />
+
+        {/* CENTER PURE BLACK DIAGNOSTIC VIEWPORT GRID */}
+        <main className="flex-1 bg-black p-1.5 min-w-0 min-h-0 overflow-hidden">
+          {layout === '1x1' && (
+            <div className="w-full h-full">
+              {renderTileCanvas(0, tilePlanes[0] || activePlane, false)}
             </div>
-          </div>
+          )}
 
-          <div className="text-[11px] font-semibold text-slate-400 pt-1">Series ({studyData.series.length})</div>
-          <div className="space-y-2">
-            {studyData.series.map((s, idx) => {
-              const planeCast: PlaneType =
-                s.plane === 'Sagittal' || s.plane === 'Coronal' ? s.plane : 'Axial';
-              return (
-                <SeriesThumbnail
-                  key={s.id}
+          {layout === '1x2' && (
+            <div className="w-full h-full grid grid-cols-2 gap-1.5">
+              {renderTileCanvas(0, 'Axial', false)}
+              {activePrior && priorVolume
+                ? renderTileCanvas(1, syncComparison ? activePlane : 'Axial', false, undefined, priorVolume)
+                : activeTool === 'cpr_path'
+                  ? renderTileCanvas(1, 'Coronal', false, undefined, volume, true)
+                  : renderTileCanvas(1, 'Sagittal', false)}
+            </div>
+          )}
+
+          {layout === '2x1' && (
+            <div className="w-full h-full grid grid-rows-2 gap-1.5">
+              {renderTileCanvas(0, 'Axial', true)}
+              {renderTileCanvas(1, 'Coronal', true)}
+            </div>
+          )}
+
+          {layout === '2x2' && (
+            <div className="w-full h-full grid grid-cols-2 grid-rows-2 gap-1.5">
+              {renderTileCanvas(0, tilePlanes[0] || 'Axial', true)}
+              {renderTileCanvas(1, tilePlanes[1] || 'Sagittal', true)}
+              {renderTileCanvas(2, tilePlanes[2] || 'Coronal', true)}
+              {renderTileCanvas(3, 'Axial', true, Math.max(0, slices.Axial - 2))}
+            </div>
+          )}
+
+          {layout === '2x3' && (
+            <div className="w-full h-full grid grid-cols-3 grid-rows-2 gap-1.5">
+              {[0, 1, 2, 3, 4, 5].map((idx) =>
+                renderTileCanvas(idx, activePlane, true, Math.min(activeGeom.maxSlice, slices[activePlane] + idx - 2)),
+              )}
+            </div>
+          )}
+
+          {layout === '3x3' && (
+            <div className="w-full h-full grid grid-cols-3 grid-rows-3 gap-1">
+              {Array.from({ length: 9 }, (_, idx) =>
+                renderTileCanvas(idx, activePlane, true, Math.max(0, Math.min(activeGeom.maxSlice, slices[activePlane] + idx - 4))),
+              )}
+            </div>
+          )}
+
+          {layout === 'mpr3' && (
+            <div className="w-full h-full grid grid-cols-12 gap-1.5">
+              <div className="col-span-7 h-full">{renderTileCanvas(0, 'Axial', false)}</div>
+              <div className="col-span-5 grid grid-rows-2 gap-1.5 h-full">
+                {renderTileCanvas(1, 'Sagittal', true)}
+                {renderTileCanvas(2, 'Coronal', true)}
+              </div>
+            </div>
+          )}
+
+          {layout === 'mpr3d' && (
+            <div className="w-full h-full grid grid-cols-12 gap-1.5">
+              {/* Primary Diagnostic Viewport matching Poster */}
+              <div className="col-span-12 md:col-span-8 lg:col-span-8 h-full min-h-0">
+                {renderTileCanvas(0, tilePlanes[0] || activePlane, false)}
+              </div>
+              {/* Right Secondary Stack: Axial / Sagittal / Coronal / 3D Volume matching Poster */}
+              <div className="hidden md:grid md:col-span-4 lg:col-span-4 grid-rows-4 gap-1.5 h-full min-h-0">
+                {renderTileCanvas(1, 'Axial', true)}
+                {renderTileCanvas(2, 'Sagittal', true)}
+                {renderTileCanvas(3, 'Coronal', true)}
+                <Volume3DViewport
                   volume={volume}
-                  plane={planeCast}
-                  title={s.seriesDescription}
-                  count={s.instanceCount}
-                  active={activeSeriesIdx === idx}
-                  onClick={() => {
-                    setActiveSeriesIdx(idx);
-                    setActivePlane(planeCast);
-                    setWw(s.windowWidth || volume.defaultWW);
-                    setWl(s.windowCenter || volume.defaultWL);
-                  }}
-                />
-              );
-            })}
-          </div>
-
-          {/* Load Local .dcm Directly into Viewer */}
-          <label className="mt-auto p-2.5 rounded-lg border border-dashed border-[#00D9F5]/40 bg-[#031522] hover:bg-[#082B40] text-center cursor-pointer transition-colors">
-            <input
-              type="file"
-              multiple
-              accept=".dcm,.dicom,.zip"
-              onChange={(e) => handleDirectDicomDrop(e.target.files)}
-              className="hidden"
-            />
-            <Upload className="w-4 h-4 text-[#00D9F5] mx-auto mb-1" />
-            <div className="text-[10px] font-semibold text-slate-200">Load Local .dcm</div>
-          </label>
-        </aside>
-
-        {/* Center: Pure Black Diagnostic Viewport(s) */}
-        <main className="flex-1 bg-black min-w-0 min-h-0 p-1">
-          {layout === 'mpr3' ? (
-            <div className="grid grid-cols-2 grid-rows-2 gap-1 w-full h-full">
-              <div className="row-span-2">
-                <DicomViewportCanvas
-                  volume={volume}
-                  plane="Axial"
-                  sliceIndex={slices.Axial}
-                  onSliceChange={(n) => setSlices((p) => ({ ...p, Axial: n }))}
-                  activeTool={activeTool}
-                  windowWidth={ww}
-                  windowCenter={wl}
-                  onWindowChange={(w, l) => {
-                    setWw(w);
-                    setWl(l);
-                  }}
-                  zoom={zoom}
-                  onZoomChange={setZoom}
-                  pan={pan}
-                  onPanChange={setPan}
-                  invert={invert}
-                  rotation={rotation}
-                  flipH={flipH}
-                  flipV={flipV}
-                  projection={projection}
-                  slabThickness={slabThickness}
-                  showOverlay={showOverlay}
-                  showCrosshair={showCrosshair}
-                  crosshairVoxel={crosshairVoxel}
-                  onCrosshairMove={handleCrosshairSync}
-                  measurements={localMeasurements}
-                  onAddMeasurement={handleAddMeasurement}
-                  patientInfo={patientInfo}
-                  seriesInfo={currentSeries}
-                  isActive={activePlane === 'Axial'}
-                  onActivate={() => setActivePlane('Axial')}
+                  preset={preset3D}
+                  onChangePreset={setPreset3D}
+                  surfaceMode={surfaceMode3D}
+                  onToggleSurfaceMode={setSurfaceMode3D}
+                  clipZ={clipZ3D}
+                  onChangeClipZ={setClipZ3D}
+                  clipX={clipX3D}
+                  onChangeClipX={setClipX3D}
+                  opacityScale={opacity3D}
+                  onChangeOpacityScale={setOpacity3D}
+                  compact
                 />
               </div>
-              <DicomViewportCanvas
-                volume={volume}
-                plane="Sagittal"
-                sliceIndex={slices.Sagittal}
-                onSliceChange={(n) => setSlices((p) => ({ ...p, Sagittal: n }))}
-                activeTool={activeTool}
-                windowWidth={ww}
-                windowCenter={wl}
-                onWindowChange={(w, l) => {
-                  setWw(w);
-                  setWl(l);
-                }}
-                zoom={zoom}
-                onZoomChange={setZoom}
-                pan={pan}
-                onPanChange={setPan}
-                invert={invert}
-                rotation={rotation}
-                flipH={flipH}
-                flipV={flipV}
-                projection={projection}
-                slabThickness={slabThickness}
-                showOverlay={showOverlay}
-                showCrosshair={showCrosshair}
-                crosshairVoxel={crosshairVoxel}
-                onCrosshairMove={handleCrosshairSync}
-                measurements={localMeasurements}
-                onAddMeasurement={handleAddMeasurement}
-                patientInfo={patientInfo}
-                seriesInfo={currentSeries}
-                compact
-                isActive={activePlane === 'Sagittal'}
-                onActivate={() => setActivePlane('Sagittal')}
-              />
-              <DicomViewportCanvas
-                volume={volume}
-                plane="Coronal"
-                sliceIndex={slices.Coronal}
-                onSliceChange={(n) => setSlices((p) => ({ ...p, Coronal: n }))}
-                activeTool={activeTool}
-                windowWidth={ww}
-                windowCenter={wl}
-                onWindowChange={(w, l) => {
-                  setWw(w);
-                  setWl(l);
-                }}
-                zoom={zoom}
-                onZoomChange={setZoom}
-                pan={pan}
-                onPanChange={setPan}
-                invert={invert}
-                rotation={rotation}
-                flipH={flipH}
-                flipV={flipV}
-                projection={projection}
-                slabThickness={slabThickness}
-                showOverlay={showOverlay}
-                showCrosshair={showCrosshair}
-                crosshairVoxel={crosshairVoxel}
-                onCrosshairMove={handleCrosshairSync}
-                measurements={localMeasurements}
-                onAddMeasurement={handleAddMeasurement}
-                patientInfo={patientInfo}
-                seriesInfo={currentSeries}
-                compact
-                isActive={activePlane === 'Coronal'}
-                onActivate={() => setActivePlane('Coronal')}
-              />
             </div>
-          ) : layout === '1x2' || layout === '2x1' ? (
-            <div className={`grid gap-1 w-full h-full ${layout === '1x2' ? 'grid-cols-2' : 'grid-rows-2'}`}>
-              {(['Axial', 'Sagittal'] as PlaneType[]).map((pl) => (
-                <DicomViewportCanvas
-                  key={pl}
-                  volume={volume}
-                  plane={pl}
-                  sliceIndex={slices[pl]}
-                  onSliceChange={(n) => setSlices((p) => ({ ...p, [pl]: n }))}
-                  activeTool={activeTool}
-                  windowWidth={ww}
-                  windowCenter={wl}
-                  onWindowChange={(w, l) => {
-                    setWw(w);
-                    setWl(l);
-                  }}
-                  zoom={zoom}
-                  onZoomChange={setZoom}
-                  pan={pan}
-                  onPanChange={setPan}
-                  invert={invert}
-                  rotation={rotation}
-                  flipH={flipH}
-                  flipV={flipV}
-                  projection={projection}
-                  slabThickness={slabThickness}
-                  showOverlay={showOverlay}
-                  showCrosshair={showCrosshair}
-                  crosshairVoxel={crosshairVoxel}
-                  onCrosshairMove={handleCrosshairSync}
-                  measurements={localMeasurements}
-                  onAddMeasurement={handleAddMeasurement}
-                  patientInfo={patientInfo}
-                  seriesInfo={currentSeries}
-                  isActive={activePlane === pl}
-                  onActivate={() => setActivePlane(pl)}
-                />
-              ))}
-            </div>
-          ) : layout === '2x2' ? (
-            <div className="grid grid-cols-2 grid-rows-2 gap-1 w-full h-full">
-              {(['Axial', 'Sagittal', 'Coronal', 'Axial'] as PlaneType[]).map((pl, idx) => (
-                <DicomViewportCanvas
-                  key={`${pl}-${idx}`}
-                  volume={volume}
-                  plane={pl}
-                  sliceIndex={idx === 3 ? Math.max(0, slices.Axial - 4) : slices[pl]}
-                  onSliceChange={(n) => setSlices((p) => ({ ...p, [pl]: n }))}
-                  activeTool={activeTool}
-                  windowWidth={idx === 3 ? Math.round(ww * 0.7) : ww}
-                  windowCenter={wl}
-                  onWindowChange={(w, l) => {
-                    setWw(w);
-                    setWl(l);
-                  }}
-                  zoom={zoom}
-                  onZoomChange={setZoom}
-                  pan={pan}
-                  onPanChange={setPan}
-                  invert={invert}
-                  rotation={rotation}
-                  flipH={flipH}
-                  flipV={flipV}
-                  projection={idx === 3 ? 'MIP' : projection}
-                  slabThickness={slabThickness}
-                  showOverlay={showOverlay}
-                  showCrosshair={showCrosshair}
-                  crosshairVoxel={crosshairVoxel}
-                  onCrosshairMove={handleCrosshairSync}
-                  measurements={localMeasurements}
-                  onAddMeasurement={handleAddMeasurement}
-                  patientInfo={patientInfo}
-                  seriesInfo={currentSeries}
-                  compact
-                  isActive={activePlane === pl && idx !== 3}
-                  onActivate={() => setActivePlane(pl)}
-                />
-              ))}
-            </div>
-          ) : (
-            <DicomViewportCanvas
-              volume={volume}
-              plane={activePlane}
-              sliceIndex={slices[activePlane]}
-              onSliceChange={(n) => setSlices((p) => ({ ...p, [activePlane]: n }))}
-              activeTool={activeTool}
-              windowWidth={ww}
-              windowCenter={wl}
-              onWindowChange={(w, l) => {
-                setWw(w);
-                setWl(l);
-              }}
-              zoom={zoom}
-              onZoomChange={setZoom}
-              pan={pan}
-              onPanChange={setPan}
-              invert={invert}
-              rotation={rotation}
-              flipH={flipH}
-              flipV={flipV}
-              projection={projection}
-              slabThickness={slabThickness}
-              showOverlay={showOverlay}
-              showCrosshair={showCrosshair}
-              crosshairVoxel={crosshairVoxel}
-              onCrosshairMove={handleCrosshairSync}
-              measurements={localMeasurements}
-              onAddMeasurement={handleAddMeasurement}
-              patientInfo={patientInfo}
-              seriesInfo={currentSeries}
-            />
           )}
         </main>
 
-        {/* Optional Right Panel: Measurements List, Slab Controls & Study Info */}
-        {showRightPanel && (
-          <aside className="w-72 bg-[#061E30] border-l border-white/10 p-3.5 flex flex-col gap-4 overflow-y-auto shrink-0 text-xs">
-            <div className="space-y-1.5 pb-3 border-b border-white/10">
-              <div className="font-display font-bold text-white">Study Calibration &amp; Info</div>
-              <div className="text-[11px] text-slate-300">{volume.sourceLabel}</div>
-              <div className="font-mono text-[11px] text-[#00D9F5]">
-                Pixel Spacing: {volume.pixelSpacingX.toFixed(2)} × {volume.pixelSpacingY.toFixed(2)} mm
-              </div>
-              <div className="font-mono text-[11px] text-slate-400">
-                Intensity Scale: {volume.isCT ? 'CT Hounsfield Units (HU)' : 'MRI Signal Intensity (SI)'}
-              </div>
-            </div>
-
-            {projection !== 'Normal' && (
-              <div className="space-y-1.5 pb-3 border-b border-white/10">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-slate-300">{projection} Slab Thickness</span>
-                  <span className="font-mono text-[#00D9F5]">{slabThickness} slices</span>
-                </div>
-                <input
-                  type="range"
-                  min={3}
-                  max={15}
-                  step={2}
-                  value={slabThickness}
-                  onChange={(e) => setSlabThickness(Number(e.target.value))}
-                  className="w-full accent-[#00D9F5]"
-                />
-              </div>
-            )}
-
-            <div className="space-y-2 flex-1">
-              <div className="flex items-center justify-between">
-                <span className="font-display font-bold text-white">Measurements ({localMeasurements.length})</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setKeyImages((prev) =>
-                      prev.includes(keyTag) ? prev.filter((k) => k !== keyTag) : [...prev, keyTag],
-                    )
-                  }
-                  className={`px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1 ${
-                    isKeyImg ? 'bg-[#FFAA00] text-[#031522]' : 'bg-[#082B40] text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Bookmark className="w-3 h-3" />
-                  <span>{isKeyImg ? 'Key Saved' : 'Key Image'}</span>
-                </button>
-              </div>
-
-              {localMeasurements.length === 0 ? (
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Select <strong>Length</strong>, <strong>Angle</strong>, <strong>Rect ROI</strong>, <strong>Ellipse</strong>, or{' '}
-                  <strong>Probe</strong> in the top toolbar and click/drag on the viewport to perform calibrated measurements.
-                </p>
-              ) : (
-                <div className="space-y-1.5">
-                  {localMeasurements.map((m) => (
-                    <div
-                      key={m.id}
-                      onClick={() => {
-                        setActivePlane(m.plane);
-                        setSlices((p) => ({ ...p, [m.plane]: m.sliceIndex }));
-                      }}
-                      className="p-2.5 rounded-lg bg-[#031522] border border-white/10 hover:border-[#00D9F5]/40 cursor-pointer flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-mono font-semibold text-[#FFAA00] truncate">{m.valueDisplay}</div>
-                        <div className="text-[10px] text-slate-400">
-                          {m.toolType.toUpperCase()} · {m.plane} Slice #{m.sliceIndex + 1}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteMeasurement(m);
-                        }}
-                        className="p-1 text-slate-400 hover:text-red-400"
-                        title="Delete Measurement"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {keyImages.length > 0 && (
-              <div className="pt-2 border-t border-white/10">
-                <div className="text-[11px] font-semibold text-slate-300 mb-1">Key Images ({keyImages.length})</div>
-                <div className="flex flex-wrap gap-1">
-                  {keyImages.map((k) => (
-                    <span key={k} className="text-[10px] font-mono text-[#FFAA00] bg-[#031522] px-2 py-0.5 rounded">
-                      {k}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </aside>
-        )}
+        {/* RIGHT INFO & ANALYSIS PANEL */}
+        <ViewerRightPanel
+          collapsed={rightCollapsed}
+          onToggleCollapse={() => setRightCollapsed((v) => !v)}
+          widthPx={rightWidth}
+          onResizeWidth={setRightWidth}
+          openSections={openRightSections}
+          onToggleSection={(sec) =>
+            setOpenRightSections((p) => (p.includes(sec) ? p.filter((x) => x !== sec) : [...p, sec]))
+          }
+          volume={volume}
+          activePlane={activePlane}
+          sliceIndex={slices[activePlane]}
+          sliceValues={activeSliceValues}
+          measurements={localMeasurements}
+          canUndo={localMeasurements.length > 0 && !localMeasurements[0]?.locked}
+          canRedo={redoStack.length > 0}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onSelectTool={(id) => setActiveTool(id as DicomTool)}
+          onUpdateMeasurement={handleUpdateMeasurement}
+          onDeleteMeasurement={handleDeleteMeasurement}
+          onJumpToMeasurement={(m) => {
+            setActivePlane(m.plane);
+            setSlices((p) => ({ ...p, [m.plane]: m.sliceIndex }));
+          }}
+          onSendSelectedToReport={handleSendToReportDraft}
+          canSendToReport={Boolean(user?.canAccessRadiologist || user?.canAccessAdmin)}
+          keyImages={keyImages}
+          onFlagKeyImage={handleFlagKeyImage}
+          onJumpToKeyImage={(k) => {
+            setActivePlane(k.plane);
+            setSlices((p) => ({ ...p, [k.plane]: k.sliceIndex }));
+            setWw(k.ww);
+            setWl(k.wl);
+          }}
+          onRemoveKeyImage={async (id) => {
+            const next = keyImages.filter((k) => k.id !== id);
+            setKeyImages(next);
+            await saveViewerState(next);
+          }}
+          imageSettings={imageSettings}
+          onChangeImageSettings={(patch) => setImageSettings((s) => ({ ...s, ...patch }))}
+          obliquePitch={obliquePitch}
+          obliqueRoll={obliqueRoll}
+          onChangeOblique={(p, r) => {
+            setObliquePitch(p);
+            setObliqueRoll(r);
+          }}
+          showReferenceRuler={showReferenceRuler}
+          onToggleReferenceRuler={() => setShowReferenceRuler((v) => !v)}
+          segBrushRadius={segBrushRadius}
+          onChangeSegBrushRadius={setSegBrushRadius}
+          segOpacity={segOpacity}
+          onChangeSegOpacity={setSegOpacity}
+          segColor={segColor}
+          onChangeSegColor={setSegColor}
+          segThreshMin={segThreshMin}
+          segThreshMax={segThreshMax}
+          onChangeSegThresh={(min, max) => {
+            setSegThreshMin(min);
+            setSegThreshMax(max);
+          }}
+          segGrowTolerance={segGrowTol}
+          onChangeSegGrowTolerance={setSegGrowTol}
+          segStats={segStats}
+          onApplyThresholdSeg={(sliceOnly) => {
+            const mask = ensureSegMask();
+            if (!mask || !volume) return;
+            const added = applyThresholdSegmentation(
+              volume,
+              mask,
+              segThreshMin,
+              segThreshMax,
+              1,
+              sliceOnly ? { plane: activePlane, sliceIndex: slices[activePlane] } : undefined,
+            );
+            setSegMaskVersion((v) => v + 1);
+            setBannerMsg({ type: 'info', text: `Threshold segmented ${added.toLocaleString()} voxels.` });
+          }}
+          onInterpolateSeg={() => {
+            const mask = ensureSegMask();
+            if (!mask || !volume) return;
+            const added = interpolateAxialMaskSlices(volume, mask, 1);
+            setSegMaskVersion((v) => v + 1);
+            setBannerMsg({ type: 'info', text: `Interpolated ${added.toLocaleString()} intermediate voxels across Z slices.` });
+          }}
+          onClearSeg={() => {
+            if (segMaskRef.current) segMaskRef.current.fill(0);
+            setSegMaskVersion((v) => v + 1);
+          }}
+          onExportSegJson={() => {
+            const mask = ensureSegMask();
+            if (!mask || !volume) return;
+            const payload = exportSegmentationJson(volume, mask);
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `BongoIQ_SEG_${studyData.order.accessionNumber}.json`;
+            a.click();
+            logExportAudit('EXPORT_SEG_JSON');
+          }}
+          hasPriorVolume={Boolean(priorVolume)}
+          syncComparison={syncComparison}
+          onToggleSyncComparison={() => setSyncComparison((v) => !v)}
+          fusionOpacity={fusionOpacity}
+          onChangeFusionOpacity={setFusionOpacity}
+          fusionOffset={fusionOffset}
+          onChangeFusionOffset={setFusionOffset}
+          priorMeasurements={priorMeasurements.map((m) => ({
+            id: m.id,
+            toolType: m.toolType,
+            valueDisplay: m.valueDisplay,
+            plane: m.plane,
+          }))}
+          patientInfo={patientInfo}
+          seriesMeta={studyData.series[activeSeriesIdx]}
+          validationNotes={studyData.study.validationNotes}
+          onOpenMetadataModal={() => setShowMetadataModal(true)}
+          onOpenRegistryModal={() => setShowRegistryModal(true)}
+        />
       </div>
 
-      {/* Bottom Bar: Slice Slider, Cine Playback & Viewport Status */}
-      <footer className="h-12 px-4 bg-[#061E30] border-t border-white/10 flex items-center justify-between gap-4 shrink-0 text-xs">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSlices((p) => ({ ...p, [activePlane]: Math.max(0, p[activePlane] - 1) }))}
-            className="p-1.5 rounded bg-[#082B40] hover:bg-[#0B344D]"
-            title="Previous Slice"
-          >
-            <SkipBack className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setCinePlaying((v) => !v)}
-            className={`px-2.5 py-1.5 rounded font-semibold flex items-center gap-1 ${
-              cinePlaying ? 'bg-[#EF4444] text-white' : 'bg-[#087CF0] text-white'
-            }`}
-          >
-            {cinePlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            <span>Cine</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSlices((p) => ({ ...p, [activePlane]: Math.min(activeGeom.maxSlice, p[activePlane] + 1) }))}
-            className="p-1.5 rounded bg-[#082B40] hover:bg-[#0B344D]"
-            title="Next Slice"
-          >
-            <SkipForward className="w-3.5 h-3.5" />
-          </button>
-          <select
-            value={cineFps}
-            onChange={(e) => setCineFps(Number(e.target.value))}
-            className="bg-[#031522] border border-white/15 rounded px-1.5 py-1 font-mono text-[11px]"
-          >
-            <option value={5}>5 FPS</option>
-            <option value={10}>10 FPS</option>
-            <option value={15}>15 FPS</option>
-            <option value={24}>24 FPS</option>
-          </select>
-        </div>
-
-        <div className="flex-1 max-w-xl flex items-center gap-3">
-          <span className="font-mono text-[11px] text-slate-300 whitespace-nowrap tabular-nums">
-            {activePlane} Slice {slices[activePlane] + 1} / {activeGeom.maxSlice + 1}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={activeGeom.maxSlice}
-            value={slices[activePlane]}
-            onChange={(e) => setSlices((p) => ({ ...p, [activePlane]: Number(e.target.value) }))}
-            className="flex-1 accent-[#00D9F5]"
-          />
-        </div>
-
-        <div className="hidden md:flex items-center gap-3 font-mono text-[11px] text-slate-300 tabular-nums">
-          <span>WW {ww} / WL {wl}</span>
-          <span>·</span>
-          <span>Tool: {activeTool.toUpperCase()}</span>
-        </div>
-      </footer>
+      {/* Bottom Cine & Status Bar matching Poster */}
+      <ViewerCineBar
+        currentSlice={slices[activePlane]}
+        totalSlices={activeGeom.maxSlice + 1}
+        onSliceChange={(next) => setSlices((p) => ({ ...p, [activePlane]: next }))}
+        cinePlaying={cinePlaying}
+        onToggleCine={() => setCinePlaying((p) => !p)}
+        onStopCine={() => {
+          setCinePlaying(false);
+          setSlices((p) => ({ ...p, [activePlane]: 0 }));
+        }}
+        cineMode={cineMode}
+        onChangeCineMode={setCineMode}
+        cineFps={cineFps}
+        onChangeCineFps={setCineFps}
+        projection={projection}
+        onChangeProjection={setProjection}
+        layout={layout}
+        onChangeLayout={(l) => {
+          setLayout(l);
+          if (l === 'mpr3' || l === 'mpr3d') setShowCrosshair(true);
+        }}
+        onToggleFullscreen={toggleFullscreen}
+        studyTitle={studyData.order.studyDescription}
+        patientCode={studyData.patient.patientCode}
+        calibrated={volume.calibrated}
+        loadingProgress={loadProgress}
+      />
 
       {/* DICOM Metadata Inspector Modal */}
       {showMetadataModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
-          onClick={() => setShowMetadataModal(false)}
-        >
-          <div
-            className="w-full max-w-2xl rounded-xl bg-[#061E30] border border-white/15 text-white overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
-              <h3 className="font-display font-bold text-sm">DICOM Metadata Inspector</h3>
-              <button type="button" onClick={() => setShowMetadataModal(false)}>
-                <X className="w-4 h-4 text-slate-400" />
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-[#031522] border border-[#00D9F5]/40 rounded-2xl p-5 text-xs space-y-3 max-h-[82vh] overflow-auto">
+            <div className="flex items-center justify-between border-b border-white/10 pb-2">
+              <h3 className="font-display font-bold text-sm text-white">DICOM Part 10 Metadata Inspector</h3>
+              <button type="button" onClick={() => setShowMetadataModal(false)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 max-h-[70vh] overflow-y-auto font-mono text-xs space-y-2">
-              {[
-                ['(0010,0010) Patient Name', studyData.patient.fullName],
-                ['(0010,0020) Patient ID', studyData.patient.patientCode],
-                ['(0008,0050) Accession Number', studyData.order.accessionNumber],
-                ['(0020,000D) Study Instance UID', studyData.study.studyInstanceUid],
-                ['(0008,0060) Modality', volume.modality],
-                ['(0028,0010/11) Matrix Rows × Cols', `${volume.height} × ${volume.width} × ${volume.depth}`],
-                ['(0028,0030) Pixel Spacing', `${volume.pixelSpacingX} \\ ${volume.pixelSpacingY} mm`],
-                ['(0018,0050) Slice Thickness', `${volume.sliceThickness} mm`],
-                ['(0020,0037) Image Orientation', volume.orientationCosines.join('\\')],
-                ['(0028,1050/51) Window Center / Width', `${wl} / ${ww}`],
-                ['Validation Status', studyData.study.validationNotes],
-              ].map(([tag, val]) => (
-                <div key={tag} className="grid grid-cols-12 gap-2 py-1.5 border-b border-white/5">
-                  <span className="col-span-5 text-[#00D9F5]">{tag}</span>
-                  <span className="col-span-7 text-slate-200 break-all">{val}</span>
-                </div>
-              ))}
+            <div className="grid grid-cols-2 gap-2 font-mono text-[11px] bg-[#061E30] p-3 rounded-xl border border-white/10">
+              <div>(0008,0060) Modality: <span className="text-[#00D9F5]">{volume.modality}</span></div>
+              <div>(0020,000D) StudyUID: <span className="text-slate-300 truncate block">{studyData.study.studyInstanceUid}</span></div>
+              <div>(0028,0030) PixelSpacing: <span className="text-[#FFAA00]">{volume.pixelSpacingX.toFixed(3)} \ {volume.pixelSpacingY.toFixed(3)}</span></div>
+              <div>(0018,0050) SliceThickness: <span className="text-[#FFAA00]">{volume.sliceThickness.toFixed(2)} mm</span></div>
+              <div>(0020,0037) ImageOrientation: <span className="text-slate-300">{volume.orientationCosines.join('\\')}</span></div>
+              <div>Matrix Volume: <span className="text-slate-300">{volume.width} × {volume.height} × {volume.depth}</span></div>
             </div>
+            <pre className="p-3 rounded-xl bg-black border border-white/10 text-[10px] font-mono text-slate-300 overflow-x-auto">
+              {studyData.study.metadataJson}
+            </pre>
           </div>
         </div>
       )}
+
+      {/* Tool Validation Registry Modal */}
+      <ToolRegistryModal open={showRegistryModal} onClose={() => setShowRegistryModal(false)} />
     </div>
   );
 }
