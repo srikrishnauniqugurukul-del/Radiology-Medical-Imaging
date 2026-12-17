@@ -20,7 +20,9 @@ import {
   HelpCircle,
   LayoutDashboard,
   LogOut,
+  Maximize2,
   Menu,
+  Minimize2,
   Monitor,
   Phone,
   Search,
@@ -111,6 +113,8 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
   const navigate = useNavigate();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [expandedMainView, setExpandedMainView] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
@@ -177,9 +181,9 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
     <div className={`min-h-screen flex ${isDarkWorkspace ? 'bg-[#031522] text-[#F2F6FA]' : 'bg-[#F2F6FA] text-slate-900'}`}>
       {/* Sidebar — Strictly locked #061E30 Navy */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-64 bg-[#061E30] text-white flex flex-col border-r border-white/10 transition-transform duration-200 lg:static lg:translate-x-0 ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
+        className={`fixed inset-y-0 left-0 z-40 w-64 bg-[#061E30] text-white flex flex-col border-r border-white/10 transition-transform duration-200 ${
+          sidebarCollapsed ? 'lg:hidden' : 'lg:static lg:translate-x-0'
+        } ${mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}`}
       >
         <div className="h-16 px-4 flex items-center justify-between border-b border-white/10 shrink-0">
           <Link
@@ -337,6 +341,27 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
           <div className="flex items-center gap-2.5 shrink-0">
             {actions}
 
+            {/* Expand Reports / Main Workspace View Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                const next = !expandedMainView;
+                setExpandedMainView(next);
+                setSidebarCollapsed(next);
+              }}
+              className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                expandedMainView
+                  ? 'bg-[#087CF0] border-[#087CF0] text-white'
+                  : isDarkWorkspace
+                    ? 'bg-[#082B40] border-white/10 text-slate-200 hover:border-[#00D9F5]/50'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+              title="Expand Main Section & Increase Report View"
+            >
+              {expandedMainView ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              <span>{expandedMainView ? 'Standard View' : 'Expand View'}</span>
+            </button>
+
             {/* Bongo Keyboard Command Center trigger */}
             <button
               type="button"
@@ -467,7 +492,9 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
         </header>
 
         {/* Main Scrollable Viewport */}
-        <main className="flex-1 p-4 lg:p-6 overflow-x-hidden">{children}</main>
+        <main className={`flex-1 overflow-x-hidden transition-all ${expandedMainView ? 'p-4 lg:p-8 text-[15px]' : 'p-4 lg:p-6'}`}>
+          {children}
+        </main>
       </div>
 
       {/* Bongo Keyboard Command Center Modal */}

@@ -1,5 +1,5 @@
 // src/pages/CustomerDashboardPage.tsx
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   CalendarCheck2,
@@ -10,11 +10,14 @@ import {
   Copy,
   Eye,
   FileText,
+  LayoutGrid,
+  Maximize2,
   Phone,
   Search,
   ShieldCheck,
   UserCircle2,
 } from 'lucide-react';
+import { DoctorImageReviewDrawer } from '../components/DoctorImageReviewDrawer';
 import { PortalLayout } from '../components/PortalLayout';
 import { useAuth } from '../context/AuthContext';
 import { authFetch } from '../lib/firebase';
@@ -58,6 +61,12 @@ export function CustomerDashboardPage() {
   const [lookupCode, setLookupCode] = useState('');
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [tableFilter, setTableFilter] = useState<'all' | 'ready' | 'progress'>('all');
+  const [showAllRows, setShowAllRows] = useState(false);
+  const [selectedReviewOrder, setSelectedReviewOrder] = useState<OrderRecord | null>(null);
+
+  const tableRef = useRef<HTMLDivElement | null>(null);
+  const reviewRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -103,6 +112,24 @@ export function CustomerDashboardPage() {
     );
     return activeAppts[0] ?? null;
   }, [data]);
+
+  const filteredTableOrders = useMemo(() => {
+    return (data?.orders ?? []).filter((ord) => {
+      const isReady = Boolean(ord.reportId) || ['Delivered', 'Report Ready', 'Signed'].includes(ord.status);
+      if (tableFilter === 'ready') return isReady;
+      if (tableFilter === 'progress') return !isReady;
+      return true;
+    });
+  }, [data?.orders, tableFilter]);
+
+  const displayedTableOrders = showAllRows ? filteredTableOrders : filteredTableOrders.slice(0, 8);
+
+  const openInlinePreview = (ord: OrderRecord) => {
+    setSelectedReviewOrder(ord);
+    window.setTimeout(() => {
+      reviewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
+  };
 
   const handleQuickLookup = (e: React.FormEvent) => {
     e.preventDefault();
@@ -203,28 +230,32 @@ export function CustomerDashboardPage() {
           )}
         </div>
 
-        {/* 4 Primary Customer KPI Cards matching Diagnostic Center Panel geometry */}
+        {/* 4 Primary Clickable Customer KPI Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           {[
             {
+              id: 'all' as const,
               label: lang === 'bn' ? 'মোট স্ক্যান' : 'My Total Scans',
               value: metrics.totalScans,
               icon: FileText,
               iconBg: 'bg-blue-50 text-[#087CF0]',
             },
             {
+              id: 'ready' as const,
               label: lang === 'bn' ? 'প্রস্তুত রিপোর্ট' : 'Reports Ready',
               value: metrics.reportsReady,
               icon: CheckCircle2,
               iconBg: 'bg-emerald-50 text-[#10B981]',
             },
             {
+              id: 'appointments' as const,
               label: lang === 'bn' ? 'আসন্ন অ্যাপয়েন্টমেন্ট' : 'Upcoming Appointments',
               value: metrics.upcomingAppointments,
               icon: CalendarCheck2,
               iconBg: 'bg-cyan-50 text-[#0099B8]',
             },
             {
+              id: 'progress' as const,
               label: lang === 'bn' ? 'রিপোর্টিং চলছে' : 'In Progress',
               value: metrics.inProgress,
               icon: Clock,
@@ -232,24 +263,55 @@ export function CustomerDashboardPage() {
             },
           ].map((kpi) => {
             const Icon = kpi.icon;
+            const isActive = kpi.id !== 'appointments' && tableFilter === kpi.id;
             return (
-              <div
+              <button
                 key={kpi.label}
-                className="bg-white rounded-xl border border-slate-200 p-5 flex items-center gap-4"
+                type="button"
+                onClick={() => {
+                  if (kpi.id === 'appointments') {
+                    navigate('/customer/appointments');
+                  } else {
+                    setTableFilter(kpi.id);
+                    setShowAllRows(true);
+                    tableRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  }
+                }}
+                className={`text-left bg-white rounded-xl border p-5 flex items-center justify-between gap-3 transition-all cursor-pointer ${
+                  isActive
+                    ? 'border-[#087CF0] ring-2 ring-[#087CF0]/20 shadow-sm'
+                    : 'border-slate-200 hover:border-[#087CF0]/50'
+                }`}
               >
-                <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 ${kpi.iconBg}`}>
-                  <Icon className="w-6 h-6" />
-                </div>
-                <div>
-                  <div className="text-2xl font-display font-extrabold text-slate-900 tabular-nums">
-                    {loading ? '—' : kpi.value}
+                <div className="flex items-center gap-4">
+                  <div className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 ${kpi.iconBg}`}>
+                    <Icon className="w-6 h-6" />
                   </div>
-                  <div className="text-xs font-medium text-slate-500 mt-0.5">{kpi.label}</div>
+                  <div>
+                    <div className="text-2xl font-display font-extrabold text-slate-900 tabular-nums">
+                      {loading ? '—' : kpi.value}
+                    </div>
+                    <div className="text-xs font-medium text-slate-500 mt-0.5">{kpi.label}</div>
+                  </div>
                 </div>
-              </div>
+                <span className="text-[10px] font-semibold text-[#087CF0] opacity-80">
+                  {kpi.id === 'appointments' ? 'Open' : isActive ? 'Expanded' : 'View'}
+                </span>
+              </button>
             );
           })}
         </div>
+
+        {/* Inline Doctor Image Arrangement & Report Preview Workspace */}
+        {selectedReviewOrder && (
+          <div ref={reviewRef}>
+            <DoctorImageReviewDrawer
+              order={selectedReviewOrder}
+              mode="customer"
+              onClose={() => setSelectedReviewOrder(null)}
+            />
+          </div>
+        )}
 
         {/* Middle Row: Live Scan Tracker (7 cols) + Upcoming Appointment & Helpdesk (5 cols) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
@@ -443,19 +505,29 @@ export function CustomerDashboardPage() {
         </div>
 
         {/* Recent Scans & Verified Reports Table */}
-        <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div ref={tableRef} className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-display font-bold text-sm text-slate-900">
-                {lang === 'bn' ? 'সাম্প্রতিক স্ক্যান ও রিপোর্টসমূহ' : 'My Scans & Verified Reports'}
+                {lang === 'bn' ? 'সাম্প্রতিক স্ক্যান ও রিপোর্টসমূহ' : 'My Scans & Verified Reports'} ({filteredTableOrders.length})
               </h2>
               <p className="text-xs text-slate-500">
-                Open your signed radiology report, download verified PDF, or inspect full DICOM imaging
+                Click any scan row to preview image arrangement &amp; report summary, or expand to view all reports
               </p>
             </div>
-            <Link to="/customer/reports" className="text-xs font-semibold text-[#087CF0] hover:underline whitespace-nowrap">
-              View All Reports
-            </Link>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAllRows((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-[#061E30] text-xs font-semibold flex items-center gap-1"
+              >
+                <Maximize2 className="w-3.5 h-3.5 text-[#087CF0]" />
+                <span>{showAllRows ? 'Compact (8)' : `Expand All (${filteredTableOrders.length})`}</span>
+              </button>
+              <Link to="/customer/reports" className="text-xs font-semibold text-[#087CF0] hover:underline whitespace-nowrap">
+                Full Reports Page
+              </Link>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -472,10 +544,15 @@ export function CustomerDashboardPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {(data?.orders ?? []).slice(0, 8).map((ord) => {
+                {displayedTableOrders.map((ord) => {
                   const isReady = Boolean(ord.reportId) || ['Delivered', 'Report Ready', 'Signed'].includes(ord.status);
+                  const isSelected = selectedReviewOrder?.id === ord.id;
                   return (
-                    <tr key={ord.id} className="hover:bg-slate-50/80 transition-colors">
+                    <tr
+                      key={ord.id}
+                      onClick={() => openInlinePreview(ord)}
+                      className={`cursor-pointer transition-colors ${isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50/80'}`}
+                    >
                       <td className="py-3 px-4 font-mono font-semibold text-[#061E30] tabular-nums">
                         {ord.accessionNumber}
                       </td>
@@ -506,8 +583,21 @@ export function CustomerDashboardPage() {
                       <td className="py-3 px-4 font-mono text-[11px] text-slate-500">
                         {ord.reportVerificationHash ? ord.reportVerificationHash : 'Pending sign-off'}
                       </td>
-                      <td className="py-3 px-4 text-right">
+                      <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openInlinePreview(ord)}
+                            title="Preview Image Layout & Report"
+                            className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                              isSelected
+                                ? 'bg-[#087CF0] border-[#087CF0] text-white'
+                                : 'border-slate-200 hover:border-[#087CF0] text-[#061E30]'
+                            }`}
+                          >
+                            <LayoutGrid className="w-3.5 h-3.5" />
+                            <span>Preview</span>
+                          </button>
                           {ord.studyId && (
                             <button
                               type="button"
@@ -543,10 +633,10 @@ export function CustomerDashboardPage() {
                     </tr>
                   );
                 })}
-                {!loading && (data?.orders ?? []).length === 0 && (
+                {!loading && displayedTableOrders.length === 0 && (
                   <tr>
                     <td colSpan={7} className="py-10 text-center text-slate-500">
-                      No diagnostic scans found for this profile yet. Click <strong>Book a Scan</strong> to schedule an
+                      No diagnostic scans found for this section yet. Click <strong>Book a Scan</strong> to schedule an
                       imaging visit.
                     </td>
                   </tr>

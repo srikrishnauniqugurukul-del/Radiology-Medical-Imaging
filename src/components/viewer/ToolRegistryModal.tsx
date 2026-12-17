@@ -2,6 +2,7 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Lock, ShieldAlert, X } from 'lucide-react';
 import { VIEWER_TOOL_REGISTRY } from '../../lib/viewerToolRegistry';
+import { getToolIcon } from './toolIcons';
 
 interface ToolRegistryModalProps {
   open: boolean;
@@ -90,9 +91,12 @@ export function ToolRegistryModal({ open, onClose }: ToolRegistryModalProps) {
               {rows.map((tool) => (
                 <tr key={tool.id} className="hover:bg-[#061E30]/60">
                   <td className="py-2 px-2 font-medium text-white">
-                    <div>{tool.name}</div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[#00D9F5] shrink-0">{getToolIcon(tool.id, 'w-4 h-4')}</span>
+                      <span>{tool.name}</span>
+                    </div>
                     {tool.disabledReason && (
-                      <div className="text-[10px] text-amber-300/90 mt-0.5">{tool.disabledReason}</div>
+                      <div className="text-[10px] text-amber-300/90 mt-0.5 pl-6">{tool.disabledReason}</div>
                     )}
                   </td>
                   <td className="py-2 px-2 text-slate-300 font-mono text-[11px]">{tool.menuGroup}</td>

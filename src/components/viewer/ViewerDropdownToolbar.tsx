@@ -24,6 +24,21 @@ import {
   type MenuGroup,
   type ViewerToolDefinition,
 } from '../../lib/viewerToolRegistry';
+import { getToolIcon } from './toolIcons';
+
+const SUBMENU_ICONS: Record<string, string> = {
+  'Window Presets': 'wwwl',
+  'LUT & Color': 'colormap',
+  Orientation: 'rotate_cw',
+  'Filters & Display': 'edge_enhance',
+  'ROI & Intensity': 'rect',
+  'Multiplanar (MPR)': 'mpr_orthogonal',
+  Neuroimaging: 'preset_brain',
+  'Vascular & Cardiac': 'vasc_stenosis',
+  'Orthopedic & Spine': 'ortho_cobb',
+  'Oncology & PET/NM': 'onc_recist',
+  'Mammo / US / RT Extensions': 'mammo_cad',
+};
 
 const MENU_GROUPS: { group: MenuGroup; icon: React.ComponentType<{ className?: string }> }[] = [
   { group: 'Navigate', icon: Compass },
@@ -137,11 +152,11 @@ export function ViewerDropdownToolbar({
     return (
       <div
         key={tool.id}
-        className={`group flex items-center justify-between gap-2 px-3 py-1.5 rounded-md text-xs transition-colors ${
+        className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs transition-colors ${
           !available
             ? 'opacity-45 cursor-not-allowed text-slate-500'
             : isActive
-              ? 'bg-[#087CF0]/30 text-[#00D9F5] border border-[#00D9F5]/40'
+              ? 'bg-[#087CF0]/35 text-[#00D9F5] border border-[#00D9F5]/50 shadow-sm shadow-[#00D9F5]/10'
               : 'text-slate-200 hover:bg-[#082B40] cursor-pointer'
         }`}
         title={disabledTooltip}
@@ -157,22 +172,26 @@ export function ViewerDropdownToolbar({
           }}
           className="flex-1 flex items-center justify-between gap-3 text-left min-w-0"
         >
-          <div className="flex items-center gap-2 min-w-0">
-            {!available ? (
-              <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-            ) : (
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  isActive ? 'bg-[#00D9F5]' : tool.validationStatus === 'requires_clinical_validation' ? 'bg-[#FFAA00]' : 'bg-emerald-400/80'
-                }`}
-              />
-            )}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span
+              className={`shrink-0 flex items-center justify-center ${
+                !available
+                  ? 'text-slate-500'
+                  : isActive
+                    ? 'text-[#00D9F5]'
+                    : tool.validationStatus === 'requires_clinical_validation'
+                      ? 'text-[#FFAA00]'
+                      : 'text-[#00D9F5]/90 group-hover:text-[#00D9F5]'
+              }`}
+            >
+              {getToolIcon(tool.id, 'w-4 h-4')}
+            </span>
             <span className="truncate font-medium">{tool.name}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {tool.implementationStatus === 'unsupported' && (
-              <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                Unsupported
+              <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 flex items-center gap-0.5">
+                <Lock className="w-2.5 h-2.5" /> Locked
               </span>
             )}
             {tool.shortcut && (
@@ -208,18 +227,19 @@ export function ViewerDropdownToolbar({
     const submenus = Array.from(new Set(tools.map((t) => t.submenuGroup).filter(Boolean))) as string[];
 
     return (
-      <div className="absolute left-0 top-full mt-1.5 w-80 bg-[#061E30]/98 backdrop-blur-md border border-[#00D9F5]/45 rounded-xl shadow-2xl shadow-black/80 p-2 z-50">
+      <div className="absolute left-0 top-full mt-1.5 w-84 bg-[#061E30]/98 backdrop-blur-md border border-[#00D9F5]/45 rounded-xl shadow-2xl shadow-black/80 p-2 z-50">
         <div className="px-2 pb-1.5 mb-1 border-b border-white/10 flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400">
           <span>{group} Tools</span>
           <span className="font-mono text-[#00D9F5]">{tools.filter(isToolAvailableForModality).length} active</span>
         </div>
 
-        {/* Nested Submenus */}
+        {/* Nested Submenus with Icons */}
         {submenus.length > 0 && (
           <div className="space-y-0.5 mb-1.5 pb-1.5 border-b border-white/10">
             {submenus.map((sub) => {
               const subTools = tools.filter((t) => t.submenuGroup === sub);
               const isOpen = openSubmenu === sub;
+              const subIconId = SUBMENU_ICONS[sub] || 'pointer';
               return (
                 <div
                   key={sub}
@@ -229,18 +249,22 @@ export function ViewerDropdownToolbar({
                   <button
                     type="button"
                     onClick={() => setOpenSubmenu(isOpen ? null : sub)}
-                    className={`w-full flex items-center justify-between px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
                       isOpen ? 'bg-[#082B40] text-[#00D9F5]' : 'text-slate-200 hover:bg-[#082B40]/70'
                     }`}
                   >
-                    <span>{sub}</span>
+                    <span className="flex items-center gap-2.5">
+                      <span className="text-[#00D9F5]">{getToolIcon(subIconId, 'w-4 h-4')}</span>
+                      <span>{sub}</span>
+                    </span>
                     <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
                   </button>
 
                   {isOpen && (
-                    <div className="sm:absolute sm:left-full sm:top-0 sm:ml-1.5 w-full sm:w-80 bg-[#031522] border border-[#00D9F5]/40 rounded-xl shadow-2xl p-2 z-50 space-y-0.5">
-                      <div className="px-2 pb-1 mb-1 border-b border-white/10 text-[10px] uppercase tracking-wider text-[#FFAA00]">
-                        {sub}
+                    <div className="sm:absolute sm:left-full sm:top-0 sm:ml-1.5 w-full sm:w-84 bg-[#031522] border border-[#00D9F5]/40 rounded-xl shadow-2xl p-2 z-50 space-y-0.5">
+                      <div className="px-2 pb-1 mb-1 border-b border-white/10 text-[10px] uppercase tracking-wider text-[#FFAA00] flex items-center gap-1.5">
+                        {getToolIcon(subIconId, 'w-3.5 h-3.5')}
+                        <span>{sub}</span>
                       </div>
                       {subTools.map(renderToolRow)}
                     </div>
@@ -311,9 +335,9 @@ export function ViewerDropdownToolbar({
 
       {/* Right: Favorites / Recent Quick Bar + Toolbar Preferences */}
       <div className="flex items-center gap-1.5 shrink-0">
-        {/* Pinned Favorites quick buttons (compact) */}
+        {/* Pinned Favorites quick buttons (compact with tool icons) */}
         <div className="hidden xl:flex items-center gap-1 bg-[#061E30] border border-white/10 rounded-lg px-1.5 py-0.5">
-          <Star className="w-3 h-3 text-[#FFAA00] fill-[#FFAA00] mr-0.5" />
+          <Star className="w-3 h-3 text-[#FFAA00] fill-[#FFAA00] mr-0.5 shrink-0" />
           {favoriteToolDefs.slice(0, 5).map((tool) => {
             const active = activeToolId === tool.id || tool.actionToolId === activeToolId;
             return (
@@ -322,11 +346,12 @@ export function ViewerDropdownToolbar({
                 type="button"
                 onClick={() => onSelectTool(tool)}
                 title={`${tool.name}${tool.shortcut ? ` (${tool.shortcut})` : ''}`}
-                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                className={`px-2 py-0.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors ${
                   active ? 'bg-[#087CF0] text-white' : 'text-slate-300 hover:bg-[#082B40] hover:text-[#00D9F5]'
                 }`}
               >
-                {tool.name.split(' ')[0]}
+                {getToolIcon(tool.id, 'w-3 h-3 shrink-0')}
+                <span>{tool.name.split(' ')[0]}</span>
               </button>
             );
           })}
@@ -369,9 +394,10 @@ export function ViewerDropdownToolbar({
                           onSelectTool(t);
                           setShowCustomize(false);
                         }}
-                        className="px-2 py-1 rounded bg-[#031522] border border-white/10 text-slate-200 hover:border-[#00D9F5] text-[11px]"
+                        className="px-2 py-1 rounded bg-[#031522] border border-white/10 text-slate-200 hover:border-[#00D9F5] text-[11px] flex items-center gap-1.5"
                       >
-                        {t.name.split('(')[0].trim()}
+                        <span className="text-[#00D9F5]">{getToolIcon(t.id, 'w-3 h-3')}</span>
+                        <span>{t.name.split('(')[0].trim()}</span>
                       </button>
                     ))}
                   </div>

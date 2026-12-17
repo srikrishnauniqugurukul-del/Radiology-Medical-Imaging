@@ -1,6 +1,6 @@
 // src/pages/DicomViewerPage.tsx
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
 import { X } from 'lucide-react';
@@ -24,7 +24,7 @@ import { useAuth } from '../context/AuthContext';
 import {
   applyRegionGrowing3D,
   applyThresholdSegmentation,
-  buildVolumeFromParsedDicoms,
+  buildSeriesVolumesFromParsedDicoms,
   computeAutoWindow,
   computeLabelmapStats,
   DEFAULT_IMAGE_SETTINGS,
@@ -32,21 +32,25 @@ import {
   extractSlice2D,
   getOrBuildVolume,
   getPlaneGeometry,
+  getUploadedVolume,
   interpolateAxialMaskSlices,
   parseDicomFiles,
-  registerUploadedVolume,
+  parseSingleDicomBytes,
+  registerUploadedSeriesVolume,
   type ColorMapId,
   type ImageDisplaySettings,
   type LutMode,
+  type ParsedDicomFile,
   type PlaneType,
   type ProjectionMode,
   type Render3DPreset,
   type ShutterShape,
   type Volume3D,
 } from '../lib/dicomEngine';
+import { describeTransferSyntax } from '../lib/dicomCodecs';
 import { authFetch } from '../lib/firebase';
 import type { MenuGroup, ViewerToolDefinition } from '../lib/viewerToolRegistry';
-import type { MeasurementRecord, OrderRecord, SeriesRecord } from '../types/bongo';
+import type { DicomInstanceRecord, MeasurementRecord, OrderRecord, SeriesRecord } from '../types/bongo';
 
 interface PriorStudyEntry {
   order: OrderRecord;
@@ -55,6 +59,7 @@ interface PriorStudyEntry {
 
 export function DicomViewerPage() {
   const { studyId } = useParams();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { profile: user } = useAuth();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -65,14 +70,26 @@ export function DicomViewerPage() {
   const [bannerMsg, setBannerMsg] = useState<{ type: 'info' | 'warn' | 'err'; text: string } | null>(null);
 
   const [studyData, setStudyData] = useState<{
-    study: { id: number; studyInstanceUid: string; volumeProfile: string; validationNotes: string; metadataJson: string };
+    study: {
+      id: number;
+      studyInstanceUid: string;
+      volumeProfile: string;
+      validationNotes: string;
+      metadataJson: string;
+      isAnonymized?: boolean;
+      transferSyntaxUid?: string;
+    };
     order: OrderRecord;
     patient: { fullName: string; patientCode: string; age: number; sex: string };
     series: SeriesRecord[];
+    instances?: DicomInstanceRecord[];
     measurements: MeasurementRecord[];
     priorStudies?: PriorStudyEntry[];
   } | null>(null);
 
+  const [seriesVolumes, setSeriesVolumes] = useState<Record<string, Volume3D>>({});
+  const [customSeriesList, setCustomSeriesList] = useState<SeriesRecord[] | null>(null);
+  const [streamingError, setStreamingError] = useState<string | null>(null);
   const [customVolume, setCustomVolume] = useState<Volume3D | null>(null);
   const [spacingMultiplier, setSpacingMultiplier] = useState(1);
   const [activeSeriesIdx, setActiveSeriesIdx] = useState(0);
@@ -174,23 +191,116 @@ export function DicomViewerPage() {
   const [localMeasurements, setLocalMeasurements] = useState<LocalMeasurement[]>([]);
   const [redoStack, setRedoStack] = useState<LocalMeasurement[]>([]);
 
-  // Fetch Study + Existing Measurements + Saved Presentation State
+  // Fetch Study + Stream Persisted Real DICOM Instances + Saved Presentation State
   useEffect(() => {
     if (!studyId) return;
+    let cancelled = false;
     setLoading(true);
-    setLoadProgress(45);
-    authFetch(`/api/studies/${studyId}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!data) {
-          setBannerMsg({ type: 'err', text: 'Unable to load requested DICOM study or access denied.' });
+    setStreamingError(null);
+    setSeriesVolumes({});
+    setCustomSeriesList(null);
+    setCustomVolume(null);
+    setActiveSeriesIdx(0);
+    setLoadProgress(20);
+
+    (async () => {
+      try {
+        const res = await authFetch(`/api/studies/${studyId}`);
+        if (!res.ok) {
+          if (!cancelled) setBannerMsg({ type: 'err', text: 'Unable to load requested DICOM study or access denied.' });
           return;
         }
+        const data = await res.json();
+        if (cancelled) return;
+
         setStudyData(data);
-        setLoadProgress(85);
-        const vol = getOrBuildVolume(data.study.volumeProfile, data.study.studyInstanceUid);
-        if (vol.depth <= 2) setLayout('1x1');
-        if (vol.isCT) {
+        setLoadProgress(45);
+
+        const loadedVolumesMap: Record<string, Volume3D> = {};
+        const seriesArr: SeriesRecord[] = Array.isArray(data.series) ? data.series : [];
+        const instancesArr: DicomInstanceRecord[] = Array.isArray(data.instances) ? data.instances : [];
+
+        // Check in-memory session registry first for freshly imported multi-series studies
+        for (const s of seriesArr) {
+          const cached = getUploadedVolume(data.study.studyInstanceUid, s.seriesInstanceUid);
+          if (cached) loadedVolumesMap[s.seriesInstanceUid] = cached;
+        }
+
+        const missingSeriesFromCache =
+          seriesArr.length === 0 || seriesArr.some((s) => !loadedVolumesMap[s.seriesInstanceUid]);
+
+        if (instancesArr.length > 0 && missingSeriesFromCache) {
+          const parsedInstances: ParsedDicomFile[] = [];
+          const chunkSize = 6;
+          for (let i = 0; i < instancesArr.length; i += chunkSize) {
+            const batch = instancesArr.slice(i, i + chunkSize);
+            const batchResults = await Promise.all(
+              batch.map(async (inst) => {
+                const fileRes = await authFetch(`/api/dicom-instances/${inst.id}/file`);
+                if (!fileRes.ok) {
+                  throw new Error(`Failed to stream ${inst.fileName} (HTTP ${fileRes.status})`);
+                }
+                const buf = await fileRes.arrayBuffer();
+                return parseSingleDicomBytes(new Uint8Array(buf), inst.fileName);
+              }),
+            );
+            parsedInstances.push(...batchResults);
+            if (cancelled) return;
+            const pct = 45 + Math.round(((i + batch.length) / instancesArr.length) * 45);
+            setLoadProgress(Math.min(92, pct));
+          }
+
+          const groups = buildSeriesVolumesFromParsedDicoms(parsedInstances);
+          if (groups.length === 0) {
+            const firstErr = parsedInstances.find((p) => !p.valid)?.error || 'No valid DICOM image frames decoded.';
+            if (data.study.volumeProfile === 'real_dicom') {
+              setStreamingError(`Real DICOM study could not decode valid pixel frames: ${firstErr}`);
+              return;
+            }
+          } else {
+            for (const g of groups) {
+              loadedVolumesMap[g.seriesInstanceUid] = g.volume;
+              registerUploadedSeriesVolume(data.study.studyInstanceUid, g.seriesInstanceUid, g.volume);
+            }
+          }
+        } else if (data.study.volumeProfile === 'real_dicom' && Object.keys(loadedVolumesMap).length === 0) {
+          setStreamingError('This real DICOM study has no verified instances stored in the server vault.');
+          return;
+        }
+
+        if (cancelled) return;
+        setSeriesVolumes(loadedVolumesMap);
+
+        const requestedSeriesUid = searchParams.get('seriesUid');
+        const matchedIdx = requestedSeriesUid
+          ? seriesArr.findIndex((s) => s.seriesInstanceUid === requestedSeriesUid)
+          : -1;
+        const initialSeriesIdx = matchedIdx >= 0 ? matchedIdx : 0;
+        if (matchedIdx >= 0) {
+          setActiveSeriesIdx(matchedIdx);
+        }
+
+        const primarySeries = seriesArr[initialSeriesIdx] || seriesArr[0];
+        const primaryVol =
+          (primarySeries && loadedVolumesMap[primarySeries.seriesInstanceUid]) ||
+          Object.values(loadedVolumesMap)[0] ||
+          (data.study.volumeProfile !== 'real_dicom'
+            ? getOrBuildVolume(data.study.volumeProfile, data.study.studyInstanceUid, primarySeries?.seriesInstanceUid)
+            : null);
+
+        if (!primaryVol) {
+          setStreamingError('Unable to assemble diagnostic pixel volume for this DICOM study.');
+          return;
+        }
+
+        const requestedLayout = searchParams.get('layout') as LayoutMode | null;
+        const validLayouts: LayoutMode[] = ['1x1', '1x2', '2x1', '2x2', '2x3', '3x3', 'mpr3', 'mpr3d'];
+        if (requestedLayout && validLayouts.includes(requestedLayout)) {
+          setLayout(requestedLayout);
+        } else if (primaryVol.depth <= 2) {
+          setLayout('1x1');
+        }
+        if (primaryVol.isCT) {
           setSegThreshMin(30);
           setSegThreshMax(85);
           setPreset3D(data.study.volumeProfile.includes('chest') ? 'soft_tissue' : 'bone');
@@ -209,21 +319,21 @@ export function DicomViewerPage() {
         if (Array.isArray(parsedMeta.keyImages)) setKeyImages(parsedMeta.keyImages);
 
         const pr = parsedMeta.presentationState;
-        setWw(pr?.ww || data.series?.[0]?.windowWidth || vol.defaultWW);
-        setWl(pr?.wl || data.series?.[0]?.windowCenter || vol.defaultWL);
+        setWw(pr?.ww || primarySeries?.windowWidth || primaryVol.defaultWW);
+        setWl(pr?.wl || primarySeries?.windowCenter || primaryVol.defaultWL);
         if (pr?.imageSettings) setImageSettings({ ...DEFAULT_IMAGE_SETTINGS, ...pr.imageSettings });
         if (typeof pr?.invert === 'boolean') setInvert(pr.invert);
         if (typeof pr?.rotation === 'number') setRotation(pr.rotation);
 
         setSlices({
-          Axial: Math.floor(vol.depth / 2),
-          Sagittal: Math.floor(vol.width / 2),
-          Coronal: Math.floor(vol.height / 2),
+          Axial: Math.floor(primaryVol.depth / 2),
+          Sagittal: Math.floor(primaryVol.width / 2),
+          Coronal: Math.floor(primaryVol.height / 2),
         });
         setCrosshairVoxel({
-          x: Math.floor(vol.width / 2),
-          y: Math.floor(vol.height / 2),
-          z: Math.floor(vol.depth / 2),
+          x: Math.floor(primaryVol.width / 2),
+          y: Math.floor(primaryVol.height / 2),
+          z: Math.floor(primaryVol.depth / 2),
         });
 
         const mapped: LocalMeasurement[] = (data.measurements || []).map((m: MeasurementRecord) => {
@@ -251,22 +361,46 @@ export function DicomViewerPage() {
         });
         setLocalMeasurements(mapped);
         setLoadProgress(100);
-      })
-      .catch((err) => {
+      } catch (err) {
         console.error(err);
-        setBannerMsg({ type: 'err', text: 'Failed to retrieve DICOM study from PACS server.' });
-      })
-      .finally(() => {
-        setLoading(false);
-        setTimeout(() => setLoadProgress(null), 500);
-      });
+        if (!cancelled) {
+          setStreamingError(err instanceof Error ? err.message : 'Failed to stream DICOM instances from server vault.');
+          setBannerMsg({ type: 'err', text: 'Failed to retrieve DICOM study from PACS server.' });
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+          setTimeout(() => setLoadProgress(null), 500);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [studyId]);
 
+  const effectiveSeriesList: SeriesRecord[] = useMemo(() => {
+    return customSeriesList || studyData?.series || [];
+  }, [customSeriesList, studyData]);
+
+  const activeSeriesMeta = effectiveSeriesList[activeSeriesIdx];
+
   const baseVolume: Volume3D | null = useMemo(() => {
+    if (activeSeriesMeta && seriesVolumes[activeSeriesMeta.seriesInstanceUid]) {
+      return seriesVolumes[activeSeriesMeta.seriesInstanceUid];
+    }
     if (customVolume) return customVolume;
+    const firstLoaded = Object.values(seriesVolumes)[0];
+    if (firstLoaded) return firstLoaded;
     if (!studyData) return null;
-    return getOrBuildVolume(studyData.study.volumeProfile, studyData.study.studyInstanceUid);
-  }, [customVolume, studyData]);
+    if (studyData.study.volumeProfile === 'real_dicom') return null;
+    return getOrBuildVolume(
+      studyData.study.volumeProfile,
+      studyData.study.studyInstanceUid,
+      activeSeriesMeta?.seriesInstanceUid,
+    );
+  }, [activeSeriesMeta, seriesVolumes, customVolume, studyData]);
 
   const volume: Volume3D | null = useMemo(() => {
     if (!baseVolume) return null;
@@ -965,45 +1099,91 @@ export function DicomViewerPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [volume, activePlane, slices, resetView]);
 
-  // Local DICOM Part 10 Upload Handler
+  // Local DICOM Part 10 Upload Handler (multi-series + multi-syntax)
   const handleLocalDicomUpload = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    setLoadProgress(30);
+    setLoadProgress(25);
     const res = await parseDicomFiles(Array.from(fileList));
-    setLoadProgress(80);
-    const vol = buildVolumeFromParsedDicoms(res.parsed);
-    if (vol) {
-      registerUploadedVolume(vol.id, vol);
-      setCustomVolume(vol);
-      setWw(vol.defaultWW);
-      setWl(vol.defaultWL);
-      setSlices({
-        Axial: Math.floor(vol.depth / 2),
-        Sagittal: Math.floor(vol.width / 2),
-        Coronal: Math.floor(vol.height / 2),
+    setLoadProgress(85);
+    if (res.seriesGroups.length > 0) {
+      const nextMap: Record<string, Volume3D> = {};
+      const nextSeriesRows: SeriesRecord[] = res.seriesGroups.map((g, idx) => {
+        nextMap[g.seriesInstanceUid] = g.volume;
+        if (studyData?.study.studyInstanceUid) {
+          registerUploadedSeriesVolume(studyData.study.studyInstanceUid, g.seriesInstanceUid, g.volume);
+        }
+        const firstInst = g.instances[0];
+        return {
+          id: 9000 + idx,
+          studyId: studyData?.study.id || 0,
+          seriesInstanceUid: g.seriesInstanceUid,
+          seriesNumber: g.seriesNumber,
+          seriesDescription: g.seriesDescription,
+          modality: g.modality,
+          plane: g.plane,
+          instanceCount: g.sliceCount,
+          sliceThickness: g.volume.sliceThickness,
+          pixelSpacingX: g.volume.pixelSpacingX,
+          pixelSpacingY: g.volume.pixelSpacingY,
+          windowWidth: g.volume.defaultWW,
+          windowCenter: g.volume.defaultWL,
+          trMs: firstInst?.trMs ?? null,
+          teMs: firstInst?.teMs ?? null,
+          tiMs: null,
+          kvp: firstInst?.kvp ?? null,
+          orientationCosines: firstInst?.orientationCosines || '1\\0\\0\\0\\1\\0',
+          transferSyntaxUid: g.transferSyntaxUid,
+          photometricInterpretation: g.photometricInterpretation,
+          isRealDicom: true,
+          studyDateDicom: firstInst?.studyDate || '',
+        };
       });
+
+      const primary = res.seriesGroups[0].volume;
+      setSeriesVolumes(nextMap);
+      setCustomSeriesList(nextSeriesRows);
+      setCustomVolume(primary);
+      setActiveSeriesIdx(0);
+      setStreamingError(null);
+      setWw(primary.defaultWW);
+      setWl(primary.defaultWL);
+      setLayout(primary.depth <= 2 ? '1x1' : 'mpr3d');
+      setSlices({
+        Axial: Math.floor(primary.depth / 2),
+        Sagittal: Math.floor(primary.width / 2),
+        Coronal: Math.floor(primary.height / 2),
+      });
+      setCrosshairVoxel({
+        x: Math.floor(primary.width / 2),
+        y: Math.floor(primary.height / 2),
+        z: Math.floor(primary.depth / 2),
+      });
+      const totalSlices = res.seriesGroups.reduce((acc, g) => acc + g.sliceCount, 0);
       setBannerMsg({
         type: res.corrupted > 0 || res.mismatchedPatients ? 'warn' : 'info',
-        text: `Loaded ${vol.sourceLabel}${res.duplicates ? ` · ${res.duplicates} dup skipped` : ''}${res.corrupted ? ` · ${res.corrupted} skipped` : ''}`,
+        text: `Loaded ${res.seriesGroups.length} real DICOM series (${totalSlices} frames)${res.duplicates ? ` · ${res.duplicates} dup skipped` : ''}${res.corrupted ? ` · ${res.corrupted} skipped` : ''}`,
       });
     } else {
-      setBannerMsg({ type: 'err', text: 'No valid uncompressed DICOM image frames found in selection.' });
+      const firstErr = res.parsed.find((p) => !p.valid)?.error || 'No supported DICOM image frames found in selection.';
+      setBannerMsg({ type: 'err', text: firstErr });
     }
     setLoadProgress(null);
   };
 
   if (loading || !studyData || !volume) {
     return (
-      <div className="min-h-screen bg-[#031522] text-white flex flex-col items-center justify-center p-6">
-        <div className="w-12 h-12 rounded-full border-4 border-[#00D9F5] border-t-transparent animate-spin mb-4" />
-        <p className="font-mono text-sm text-[#00D9F5]">
-          {loading ? 'Loading calibrated 3D DICOM volume…' : 'DICOM Study not found or access restricted.'}
+      <div className="min-h-screen bg-[#031522] text-white flex flex-col items-center justify-center p-6 text-center max-w-lg mx-auto">
+        {loading && <div className="w-12 h-12 rounded-full border-4 border-[#00D9F5] border-t-transparent animate-spin mb-4" />}
+        <p className={`font-mono text-sm ${streamingError ? 'text-red-300' : 'text-[#00D9F5]'}`}>
+          {loading
+            ? `Streaming & decoding DICOM volume${loadProgress ? ` (${loadProgress}%)` : ''}…`
+            : streamingError || 'DICOM Study not found or access restricted.'}
         </p>
         {!loading && (
           <button
             type="button"
             onClick={() => navigate(-1)}
-            className="mt-4 px-4 py-2 rounded-lg bg-[#087CF0] text-xs font-semibold"
+            className="mt-4 px-4 py-2 rounded-lg bg-[#087CF0] text-xs font-semibold hover:bg-[#00D9F5] hover:text-[#031522]"
           >
             Go Back
           </button>
@@ -1075,7 +1255,7 @@ export function DicomViewerPage() {
         measurements={localMeasurements}
         onAddMeasurement={handleAddMeasurement}
         patientInfo={patientInfo}
-        seriesInfo={studyData.series[activeSeriesIdx]}
+        seriesInfo={effectiveSeriesList[activeSeriesIdx]}
         compact={compact}
         isActive={activeTileIdx === tileIndex}
         onActivate={() => {
@@ -1107,6 +1287,15 @@ export function DicomViewerPage() {
           setActiveSeriesIdx(seriesIdx);
           setTilePlanes((p) => ({ ...p, [tileIndex]: droppedPlane }));
           setActivePlane(droppedPlane);
+          const s = effectiveSeriesList[seriesIdx];
+          const nextVol = (s && seriesVolumes[s.seriesInstanceUid]) || volume;
+          setSlices({
+            Axial: Math.floor(nextVol.depth / 2),
+            Sagittal: Math.floor(nextVol.width / 2),
+            Coronal: Math.floor(nextVol.height / 2),
+          });
+          setWw(s?.windowWidth || nextVol.defaultWW);
+          setWl(s?.windowCenter || nextVol.defaultWL);
         }}
         canvasExportRef={exportCanvasRef}
       />
@@ -1189,17 +1378,28 @@ export function DicomViewerPage() {
           volume={volume}
           patient={studyData.patient}
           order={studyData.order}
-          seriesList={studyData.series}
+          seriesList={effectiveSeriesList}
+          seriesVolumes={seriesVolumes}
+          isDemoVolume={!volume.isRealDicom}
           activeSeriesIdx={activeSeriesIdx}
           onSelectSeries={(idx, plane) => {
             setActiveSeriesIdx(idx);
             setActivePlane(plane);
             setTilePlanes((p) => ({ ...p, [activeTileIdx]: plane }));
-            const s = studyData.series[idx];
-            if (s) {
-              setWw(s.windowWidth || volume.defaultWW);
-              setWl(s.windowCenter || volume.defaultWL);
-            }
+            const s = effectiveSeriesList[idx];
+            const nextVol = (s && seriesVolumes[s.seriesInstanceUid]) || volume;
+            setSlices({
+              Axial: Math.floor(nextVol.depth / 2),
+              Sagittal: Math.floor(nextVol.width / 2),
+              Coronal: Math.floor(nextVol.height / 2),
+            });
+            setCrosshairVoxel({
+              x: Math.floor(nextVol.width / 2),
+              y: Math.floor(nextVol.height / 2),
+              z: Math.floor(nextVol.depth / 2),
+            });
+            setWw(s?.windowWidth || nextVol.defaultWW);
+            setWl(s?.windowCenter || nextVol.defaultWL);
           }}
           priorStudies={studyData.priorStudies || []}
           activePriorStudyId={activePrior?.study.id ?? null}
@@ -1314,6 +1514,7 @@ export function DicomViewerPage() {
           activePlane={activePlane}
           sliceIndex={slices[activePlane]}
           sliceValues={activeSliceValues}
+          activeToolId={activeTool}
           measurements={localMeasurements}
           canUndo={localMeasurements.length > 0 && !localMeasurements[0]?.locked}
           canRedo={redoStack.length > 0}
@@ -1416,7 +1617,7 @@ export function DicomViewerPage() {
             plane: m.plane,
           }))}
           patientInfo={patientInfo}
-          seriesMeta={studyData.series[activeSeriesIdx]}
+          seriesMeta={effectiveSeriesList[activeSeriesIdx]}
           validationNotes={studyData.study.validationNotes}
           onOpenMetadataModal={() => setShowMetadataModal(true)}
           onOpenRegistryModal={() => setShowRegistryModal(true)}
@@ -1453,29 +1654,49 @@ export function DicomViewerPage() {
       />
 
       {/* DICOM Metadata Inspector Modal */}
-      {showMetadataModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl bg-[#031522] border border-[#00D9F5]/40 rounded-2xl p-5 text-xs space-y-3 max-h-[82vh] overflow-auto">
-            <div className="flex items-center justify-between border-b border-white/10 pb-2">
-              <h3 className="font-display font-bold text-sm text-white">DICOM Part 10 Metadata Inspector</h3>
-              <button type="button" onClick={() => setShowMetadataModal(false)} className="text-slate-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
+      {showMetadataModal && (() => {
+        const curSeries = effectiveSeriesList[activeSeriesIdx];
+        const tsUid = volume.transferSyntaxUid || curSeries?.transferSyntaxUid || studyData.study.transferSyntaxUid || '1.2.840.10008.1.2.1';
+        const curInst = studyData.instances?.find((inst) => inst.seriesId === curSeries?.id) || studyData.instances?.[0];
+        return (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-2xl bg-[#031522] border border-[#00D9F5]/40 rounded-2xl p-5 text-xs space-y-3 max-h-[85vh] overflow-auto">
+              <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                <div>
+                  <h3 className="font-display font-bold text-sm text-white">DICOM Part 10 Metadata Inspector</h3>
+                  <div className="text-[10px] font-mono text-slate-400">
+                    {volume.isRealDicom ? 'Real Clinical DICOM Part 10' : 'Demo Volume'}
+                    {studyData.study.isAnonymized ? ' · PHI Anonymized' : ''}
+                  </div>
+                </div>
+                <button type="button" onClick={() => setShowMetadataModal(false)} className="text-slate-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[11px] bg-[#061E30] p-3 rounded-xl border border-white/10">
+                <div>(0010,0020) Patient ID: <span className="text-white">{studyData.study.isAnonymized ? 'ANON-REDACTED' : studyData.patient.patientCode}</span></div>
+                <div>(0010,0010) Patient: <span className="text-white">{studyData.study.isAnonymized ? 'DE-IDENTIFIED' : `${studyData.patient.fullName} (${studyData.patient.age}${studyData.patient.sex})`}</span></div>
+                <div>(0008,0020) Study Date: <span className="text-slate-200">{volume.studyDate || curSeries?.studyDateDicom || patientInfo.studyDate}</span></div>
+                <div>(0008,0060) Modality: <span className="text-[#00D9F5]">{volume.modality}</span></div>
+                <div className="sm:col-span-2">(0008,1030) Study Desc: <span className="text-slate-200">{volume.studyDescription || patientInfo.studyDesc}</span></div>
+                <div className="sm:col-span-2">(0008,103E) Series Desc: <span className="text-slate-200">{curSeries?.seriesDescription || '—'}</span></div>
+                <div>(0018,0050) Slice Thickness: <span className="text-[#FFAA00]">{volume.sliceThickness.toFixed(2)} mm</span></div>
+                <div>(0028,0030) Pixel Spacing: <span className="text-[#FFAA00]">{volume.pixelSpacingX.toFixed(3)} \ {volume.pixelSpacingY.toFixed(3)} mm</span></div>
+                <div>(0028,0004) Photometric: <span className="text-slate-200">{volume.photometricInterpretation || curSeries?.photometricInterpretation || 'MONOCHROME2'}</span></div>
+                <div>Matrix Volume: <span className="text-slate-200">{volume.width} × {volume.height} × {volume.depth}</span></div>
+                <div className="sm:col-span-2">(0002,0010) Transfer Syntax: <span className="text-[#00D9F5]">{tsUid} ({describeTransferSyntax(tsUid)})</span></div>
+                <div className="sm:col-span-2">(0020,0037) Image Orientation: <span className="text-slate-300">{curSeries?.orientationCosines || volume.orientationCosines.join('\\')}</span></div>
+                <div className="sm:col-span-2">(0020,0032) Image Position: <span className="text-slate-300">{curInst?.imagePositionPatient || volume.imagePositionPatient || '—'}</span></div>
+                <div className="sm:col-span-2">(0020,000D) Study UID: <span className="text-slate-300 break-all">{studyData.study.studyInstanceUid}</span></div>
+                <div className="sm:col-span-2">(0020,000E) Series UID: <span className="text-slate-300 break-all">{curSeries?.seriesInstanceUid || volume.seriesInstanceUid || '—'}</span></div>
+              </div>
+              <pre className="p-3 rounded-xl bg-black border border-white/10 text-[10px] font-mono text-slate-300 overflow-x-auto">
+                {studyData.study.metadataJson}
+              </pre>
             </div>
-            <div className="grid grid-cols-2 gap-2 font-mono text-[11px] bg-[#061E30] p-3 rounded-xl border border-white/10">
-              <div>(0008,0060) Modality: <span className="text-[#00D9F5]">{volume.modality}</span></div>
-              <div>(0020,000D) StudyUID: <span className="text-slate-300 truncate block">{studyData.study.studyInstanceUid}</span></div>
-              <div>(0028,0030) PixelSpacing: <span className="text-[#FFAA00]">{volume.pixelSpacingX.toFixed(3)} \ {volume.pixelSpacingY.toFixed(3)}</span></div>
-              <div>(0018,0050) SliceThickness: <span className="text-[#FFAA00]">{volume.sliceThickness.toFixed(2)} mm</span></div>
-              <div>(0020,0037) ImageOrientation: <span className="text-slate-300">{volume.orientationCosines.join('\\')}</span></div>
-              <div>Matrix Volume: <span className="text-slate-300">{volume.width} × {volume.height} × {volume.depth}</span></div>
-            </div>
-            <pre className="p-3 rounded-xl bg-black border border-white/10 text-[10px] font-mono text-slate-300 overflow-x-auto">
-              {studyData.study.metadataJson}
-            </pre>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Tool Validation Registry Modal */}
       <ToolRegistryModal open={showRegistryModal} onClose={() => setShowRegistryModal(false)} />

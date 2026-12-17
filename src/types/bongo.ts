@@ -104,6 +104,34 @@ export interface SeriesRecord {
   tiMs: number | null;
   kvp: number | null;
   orientationCosines: string;
+  transferSyntaxUid?: string;
+  photometricInterpretation?: string;
+  isRealDicom?: boolean;
+  studyDateDicom?: string;
+}
+
+export interface DicomInstanceRecord {
+  id: number;
+  studyId: number;
+  seriesId: number;
+  sopInstanceUid: string;
+  instanceNumber: number;
+  sliceLocation: number | null;
+  imagePositionPatient: string;
+  imageOrientationPatient: string;
+  transferSyntaxUid: string;
+  photometricInterpretation: string;
+  rows: number;
+  columns: number;
+  bitsAllocated: number;
+  numberOfFrames: number;
+  pixelSpacingX: number;
+  pixelSpacingY: number;
+  sliceThickness: number;
+  fileName: string;
+  fileSizeBytes: number;
+  sha256Hash: string;
+  isAnonymized: boolean;
 }
 
 export interface MeasurementRecord {

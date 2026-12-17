@@ -1,5 +1,5 @@
 // src/pages/OrdersWorklistPage.tsx
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Clock,
@@ -8,11 +8,12 @@ import {
   FilePlus2,
   FileText,
   History,
+  LayoutGrid,
   Search,
-  SlidersHorizontal,
   UserPlus,
   X,
 } from 'lucide-react';
+import { DoctorImageReviewDrawer } from '../components/DoctorImageReviewDrawer';
 import { PortalLayout, type PortalMode } from '../components/PortalLayout';
 import { authFetch } from '../lib/firebase';
 import { generateClinicalReportPdf } from '../lib/pdfReport';
@@ -37,7 +38,9 @@ export function OrdersWorklistPage({ mode }: OrdersWorklistPageProps) {
   const [modalityFilter, setModalityFilter] = useState('ALL');
   const [priorityFilter, setPriorityFilter] = useState('ALL');
   const [page, setPage] = useState(1);
-  const pageSize = 10;
+  const [pageSize, setPageSize] = useState<number>(10);
+  const [selectedReviewOrder, setSelectedReviewOrder] = useState<OrderRecord | null>(null);
+  const reviewRef = useRef<HTMLDivElement | null>(null);
 
   // Timeline modal state
   const [timelineOrder, setTimelineOrder] = useState<OrderRecord | null>(null);
@@ -106,8 +109,16 @@ export function OrdersWorklistPage({ mode }: OrdersWorklistPageProps) {
     });
   }, [orders, activeTab, modalityFilter, priorityFilter, search]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const paginated = filtered.slice((page - 1) * pageSize, page * pageSize);
+  const effectivePageSize = pageSize === -1 ? Math.max(1, filtered.length) : pageSize;
+  const totalPages = Math.max(1, Math.ceil(filtered.length / effectivePageSize));
+  const paginated = filtered.slice((page - 1) * effectivePageSize, page * effectivePageSize);
+
+  const openInlineReview = (ord: OrderRecord) => {
+    setSelectedReviewOrder(ord);
+    window.setTimeout(() => {
+      reviewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
+  };
 
   const openTimeline = async (ord: OrderRecord) => {
     setTimelineOrder(ord);
@@ -243,6 +254,7 @@ export function OrdersWorklistPage({ mode }: OrdersWorklistPageProps) {
                   onClick={() => {
                     setActiveTab(t.id);
                     setPage(1);
+                    setPageSize((prev) => (prev < 25 ? 25 : prev));
                   }}
                   className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
                     activeTab === t.id
@@ -303,9 +315,37 @@ export function OrdersWorklistPage({ mode }: OrdersWorklistPageProps) {
                 <option value="Urgent">Urgent</option>
                 <option value="Routine">Routine</option>
               </select>
+
+              <select
+                value={pageSize}
+                aria-label="Reports View Size"
+                onChange={(e) => {
+                  setPageSize(Number(e.target.value));
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${
+                  isDark ? 'bg-[#031522] border-white/15 text-[#00D9F5]' : 'bg-slate-50 border-slate-200 text-[#087CF0]'
+                }`}
+              >
+                <option value={10}>View: 10 Rows</option>
+                <option value={25}>View: 25 Rows</option>
+                <option value={-1}>Expand: Show All ({filtered.length})</option>
+              </select>
             </div>
           </div>
         </div>
+
+        {/* Inline Doctor Image Arrangement & Report Review Workspace */}
+        {selectedReviewOrder && (
+          <div ref={reviewRef}>
+            <DoctorImageReviewDrawer
+              order={selectedReviewOrder}
+              mode={mode === 'customer' ? 'customer' : mode === 'radiologist' ? 'radiologist' : mode === 'admin' ? 'admin' : 'client'}
+              onClose={() => setSelectedReviewOrder(null)}
+              onOrderUpdated={loadData}
+            />
+          </div>
+        )}
 
         {/* High-Density Operational Orders Table */}
         <div
@@ -337,12 +377,23 @@ export function OrdersWorklistPage({ mode }: OrdersWorklistPageProps) {
                 </tr>
               </thead>
               <tbody className={`divide-y ${isDark ? 'divide-white/5' : 'divide-slate-100'}`}>
-                {paginated.map((ord, idx) => (
+                {paginated.map((ord, idx) => {
+                  const isSelected = selectedReviewOrder?.id === ord.id;
+                  return (
                   <tr
                     key={ord.id}
-                    className={`transition-colors ${isDark ? 'hover:bg-[#082B40]/60' : 'hover:bg-slate-50'}`}
+                    onClick={() => openInlineReview(ord)}
+                    className={`cursor-pointer transition-colors ${
+                      isSelected
+                        ? isDark
+                          ? 'bg-[#082B40]'
+                          : 'bg-blue-50/80'
+                        : isDark
+                          ? 'hover:bg-[#082B40]/60'
+                          : 'hover:bg-slate-50'
+                    }`}
                   >
-                    <td className="py-3 px-3 tabular-nums opacity-60">{(page - 1) * pageSize + idx + 1}</td>
+                    <td className="py-3 px-3 tabular-nums opacity-60">{(page - 1) * effectivePageSize + idx + 1}</td>
                     <td className="py-3 px-3">
                       <div className={`font-mono font-bold tabular-nums ${isDark ? 'text-[#00D9F5]' : 'text-[#061E30]'}`}>
                         {ord.accessionNumber}
@@ -395,8 +446,23 @@ export function OrdersWorklistPage({ mode }: OrdersWorklistPageProps) {
                     <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">
                       {ord.turnaroundMinutes > 0 ? `${ord.turnaroundMinutes}m` : '—'}
                     </td>
-                    <td className="py-3 px-3 text-right">
+                    <td className="py-3 px-3 text-right" onClick={(e) => e.stopPropagation()}>
                       <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openInlineReview(ord)}
+                          title="Arrange Images & Review Report"
+                          className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                            isSelected
+                              ? 'bg-[#087CF0] text-white'
+                              : isDark
+                                ? 'bg-[#031522] border border-white/15 text-[#00D9F5] hover:border-[#00D9F5]'
+                                : 'bg-slate-100 hover:bg-blue-50 text-[#061E30]'
+                          }`}
+                        >
+                          <LayoutGrid className="w-3.5 h-3.5" />
+                          <span>Arrange</span>
+                        </button>
                         {/* EYE ICON — Opens Dedicated Full-Screen DICOM Image Viewer */}
                         {ord.studyId && (
                           <button
@@ -459,7 +525,8 @@ export function OrdersWorklistPage({ mode }: OrdersWorklistPageProps) {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
                 {!loading && paginated.length === 0 && (
                   <tr>
                     <td colSpan={11} className="py-12 text-center opacity-70">

@@ -1,6 +1,13 @@
 // src/lib/dicomEngine.ts
 import dicomParser from 'dicom-parser';
 import JSZip from 'jszip';
+import {
+  anonymizeDicomPart10Bytes,
+  computeSliceNormalCoordinate,
+  decodeDicomPixelFrame,
+  describeTransferSyntax,
+  isSupportedTransferSyntax,
+} from './dicomCodecs';
 
 export type PlaneType = 'Axial' | 'Sagittal' | 'Coronal';
 export type ProjectionMode = 'Normal' | 'MIP' | 'MinIP' | 'AvgIP';
@@ -52,24 +59,46 @@ export interface Volume3D {
   frameTimeMs?: number;
   hasPetSuvTags?: boolean;
   suvFactor?: number;
+  photometricInterpretation?: string;
+  transferSyntaxUid?: string;
+  studyDate?: string;
+  studyDescription?: string;
+  imagePositionPatient?: string;
+  seriesInstanceUid?: string;
+  isRealDicom?: boolean;
 }
 
 export interface ParsedDicomFile {
   fileName: string;
   valid: boolean;
   error?: string;
+  rawBytes?: Uint8Array;
+  anonymized?: boolean;
   patientName: string;
   patientId: string;
+  patientSex: string;
+  patientAge: string;
+  patientBirthDate: string;
+  studyDate: string;
+  studyDescription: string;
   studyInstanceUid: string;
   seriesInstanceUid: string;
   sopInstanceUid: string;
+  transferSyntaxUid: string;
+  transferSyntaxName: string;
+  photometricInterpretation: string;
   modality: string;
   bodyPart: string;
   seriesDescription: string;
   seriesNumber: number;
   instanceNumber: number;
+  sliceLocation: number | null;
+  imagePositionPatient: string;
+  spatialCoordinate: number | null;
   rows: number;
   columns: number;
+  bitsAllocated: number;
+  numberOfFrames: number;
   pixelSpacingX: number;
   pixelSpacingY: number;
   sliceThickness: number;
@@ -83,37 +112,251 @@ export interface ParsedDicomFile {
   frameTimeMs?: number;
   orientationCosines: string;
   pixelData?: Int16Array;
+  extraFrames?: Int16Array[];
 }
 
-// Client-side session cache for freshly uploaded real DICOM Part 10 volumes
+export interface ParsedSeriesGroup {
+  seriesInstanceUid: string;
+  seriesNumber: number;
+  seriesDescription: string;
+  modality: string;
+  plane: PlaneType;
+  sliceCount: number;
+  rows: number;
+  columns: number;
+  transferSyntaxUid: string;
+  photometricInterpretation: string;
+  volume: Volume3D;
+  instances: ParsedDicomFile[];
+}
+
+// Client-side session cache for freshly uploaded or streamed real DICOM Part 10 volumes
 const uploadedVolumeRegistry = new Map<string, Volume3D>();
+const uploadedSeriesVolumeRegistry = new Map<string, Volume3D>();
 
 export function registerUploadedVolume(studyUid: string, volume: Volume3D): void {
   uploadedVolumeRegistry.set(studyUid, volume);
+  if (volume.seriesInstanceUid) {
+    uploadedSeriesVolumeRegistry.set(`${studyUid}::${volume.seriesInstanceUid}`, volume);
+  }
 }
 
-export function getUploadedVolume(studyUid: string | null | undefined): Volume3D | undefined {
+export function registerUploadedSeriesVolume(studyUid: string, seriesUid: string, volume: Volume3D): void {
+  uploadedSeriesVolumeRegistry.set(`${studyUid}::${seriesUid}`, volume);
+  if (!uploadedVolumeRegistry.has(studyUid)) {
+    uploadedVolumeRegistry.set(studyUid, volume);
+  }
+}
+
+export function getUploadedVolume(studyUid: string | null | undefined, seriesUid?: string | null): Volume3D | undefined {
   if (!studyUid) return undefined;
+  if (seriesUid) {
+    const sVol = uploadedSeriesVolumeRegistry.get(`${studyUid}::${seriesUid}`);
+    if (sVol) return sVol;
+  }
   return uploadedVolumeRegistry.get(studyUid);
 }
 
-// Real DICOM Part 10 parser (supports .dcm files & .zip archives)
-export async function parseDicomFiles(files: File[]): Promise<{
+function makeInvalidParsedDicom(fileName: string, error: string): ParsedDicomFile {
+  return {
+    fileName,
+    valid: false,
+    error,
+    patientName: '',
+    patientId: '',
+    patientSex: '',
+    patientAge: '',
+    patientBirthDate: '',
+    studyDate: '',
+    studyDescription: '',
+    studyInstanceUid: '',
+    seriesInstanceUid: '',
+    sopInstanceUid: '',
+    transferSyntaxUid: '',
+    transferSyntaxName: '',
+    photometricInterpretation: 'MONOCHROME2',
+    modality: '',
+    bodyPart: '',
+    seriesDescription: '',
+    seriesNumber: 1,
+    instanceNumber: 1,
+    sliceLocation: null,
+    imagePositionPatient: '',
+    spatialCoordinate: null,
+    rows: 0,
+    columns: 0,
+    bitsAllocated: 16,
+    numberOfFrames: 1,
+    pixelSpacingX: 0,
+    pixelSpacingY: 0,
+    sliceThickness: 0,
+    windowWidth: 1000,
+    windowCenter: 500,
+    rescaleSlope: 1,
+    rescaleIntercept: 0,
+    orientationCosines: '1\\0\\0\\0\\1\\0',
+  };
+}
+
+function inferPlaneFromCosines(cosinesStr: string): PlaneType {
+  const parts = cosinesStr.split('\\').map((n) => parseFloat(n));
+  if (parts.length < 6 || !parts.slice(0, 6).every(Number.isFinite)) return 'Axial';
+  const nx = Math.abs(parts[1] * parts[5] - parts[2] * parts[4]);
+  const ny = Math.abs(parts[2] * parts[3] - parts[0] * parts[5]);
+  const nz = Math.abs(parts[0] * parts[4] - parts[1] * parts[3]);
+  if (nx >= ny && nx >= nz) return 'Sagittal';
+  if (ny >= nx && ny >= nz) return 'Coronal';
+  return 'Axial';
+}
+
+// Parse & optionally anonymize a single DICOM Part 10 byte buffer
+export function parseSingleDicomBytes(
+  rawInput: Uint8Array,
+  fileName: string,
+  options: { anonymize?: boolean; pseudoId?: string } = {},
+): ParsedDicomFile {
+  if (rawInput.length < 132) {
+    return makeInvalidParsedDicom(fileName, 'File too small or invalid DICOM Part 10 header (<132 bytes)');
+  }
+
+  try {
+    let workingBytes = rawInput;
+    let didAnonymize = false;
+    if (options.anonymize) {
+      const anon = anonymizeDicomPart10Bytes(rawInput, options.pseudoId);
+      workingBytes = anon.bytes;
+      didAnonymize = true;
+    }
+
+    const dataSet = dicomParser.parseDicom(workingBytes);
+    const transferSyntaxUid = (dataSet.string('x00020010') || '1.2.840.10008.1.2.1').trim();
+    const syntaxCheck = isSupportedTransferSyntax(transferSyntaxUid);
+    if (!syntaxCheck.supported) {
+      return makeInvalidParsedDicom(fileName, syntaxCheck.reason || `Unsupported Transfer Syntax ${transferSyntaxUid}`);
+    }
+
+    const rows = dataSet.uint16('x00280010') || 0;
+    const columns = dataSet.uint16('x00280011') || 0;
+    if (rows <= 0 || columns <= 0) {
+      return makeInvalidParsedDicom(fileName, 'Invalid DICOM Rows/Columns matrix dimensions');
+    }
+
+    const modality = (dataSet.string('x00080060') || 'OT').trim().toUpperCase();
+    const photometric = (dataSet.string('x00280004') || 'MONOCHROME2').trim().toUpperCase();
+    const bitsAllocated = dataSet.uint16('x00280100') || 16;
+    const numberOfFrames = Math.max(1, parseInt(dataSet.string('x00280008') || '1', 10) || 1);
+    const slope = parseFloat(dataSet.string('x00281053') || '1') || 1;
+    const intercept = parseFloat(dataSet.string('x00281052') || '0') || 0;
+
+    // Decode first frame + any additional multi-frame slices cleanly
+    const firstFrame = decodeDicomPixelFrame(dataSet, workingBytes, transferSyntaxUid, 0);
+    const extraFrames: Int16Array[] = [];
+    for (let f = 1; f < numberOfFrames; f++) {
+      try {
+        const nextFrame = decodeDicomPixelFrame(dataSet, workingBytes, transferSyntaxUid, f);
+        extraFrames.push(nextFrame.values);
+      } catch {
+        break;
+      }
+    }
+
+    // Imager Pixel Spacing (0018,1164) fallback for X-Ray DX/CR when PixelSpacing (0028,0030) absent
+    const spacingStr = dataSet.string('x00280030') || dataSet.string('x00181164') || '';
+    const spacingParts = spacingStr.split('\\').map((n) => parseFloat(n));
+    const pixelSpacingY = Number.isFinite(spacingParts[0]) && spacingParts[0] > 0 ? spacingParts[0] : 0;
+    const pixelSpacingX = Number.isFinite(spacingParts[1]) && spacingParts[1] > 0 ? spacingParts[1] : pixelSpacingY;
+
+    const wwRaw = (dataSet.string('x00281051') || '').split('\\')[0];
+    const wcRaw = (dataSet.string('x00281050') || '').split('\\')[0];
+    const dynamicSpan = Math.max(20, firstFrame.maxVal - firstFrame.minVal);
+    const autoMid = Math.round((firstFrame.maxVal + firstFrame.minVal) / 2);
+
+    const parsedWW = parseFloat(wwRaw);
+    const parsedWL = parseFloat(wcRaw);
+    const windowWidth = Number.isFinite(parsedWW) && parsedWW > 0 ? parsedWW : modality === 'CT' ? 400 : dynamicSpan;
+    const windowCenter = Number.isFinite(parsedWL) ? parsedWL : modality === 'CT' ? 40 : autoMid;
+
+    const orientationCosines = (dataSet.string('x00200037') || '1\\0\\0\\0\\1\\0').trim();
+    const imagePositionPatient = (dataSet.string('x00200032') || '').trim();
+    const sliceLocRaw = parseFloat(dataSet.string('x00201041') || '');
+    const sliceLocation = Number.isFinite(sliceLocRaw) ? sliceLocRaw : null;
+    const spatialCoordinate = computeSliceNormalCoordinate(orientationCosines, imagePositionPatient);
+
+    return {
+      fileName,
+      valid: true,
+      rawBytes: workingBytes,
+      anonymized: didAnonymize,
+      patientName: (dataSet.string('x00100010') || 'DE-IDENTIFIED').replace(/\^/g, ' ').trim(),
+      patientId: (dataSet.string('x00100020') || 'ANON-ID').trim(),
+      patientSex: (dataSet.string('x00100040') || '').trim(),
+      patientAge: (dataSet.string('x00101010') || '').trim(),
+      patientBirthDate: (dataSet.string('x00100030') || '').trim(),
+      studyDate: (dataSet.string('x00080020') || '').trim(),
+      studyDescription: (dataSet.string('x00081030') || '').trim(),
+      studyInstanceUid: (dataSet.string('x0020000d') || '').trim(),
+      seriesInstanceUid: (dataSet.string('x0020000e') || '').trim(),
+      sopInstanceUid: (dataSet.string('x00080018') || `SOP-${fileName}`).trim(),
+      transferSyntaxUid,
+      transferSyntaxName: describeTransferSyntax(transferSyntaxUid),
+      photometricInterpretation: photometric,
+      modality,
+      bodyPart: (dataSet.string('x00180015') || 'GENERAL').trim(),
+      seriesDescription: (dataSet.string('x0008103e') || `${modality} Series`).trim(),
+      seriesNumber: parseInt(dataSet.string('x00200011') || '1', 10) || 1,
+      instanceNumber: parseInt(dataSet.string('x00200013') || '1', 10) || 1,
+      sliceLocation,
+      imagePositionPatient,
+      spatialCoordinate,
+      rows,
+      columns,
+      bitsAllocated,
+      numberOfFrames,
+      pixelSpacingX,
+      pixelSpacingY,
+      sliceThickness: parseFloat(dataSet.string('x00180050') || '3') || 3,
+      windowWidth,
+      windowCenter,
+      rescaleSlope: slope,
+      rescaleIntercept: intercept,
+      trMs: parseFloat(dataSet.string('x00180080') || '') || undefined,
+      teMs: parseFloat(dataSet.string('x00180081') || '') || undefined,
+      kvp: parseFloat(dataSet.string('x00180060') || '') || undefined,
+      frameTimeMs: parseFloat(dataSet.string('x00181063') || '') || undefined,
+      orientationCosines,
+      pixelData: firstFrame.values,
+      extraFrames: extraFrames.length > 0 ? extraFrames : undefined,
+    };
+  } catch (err) {
+    return makeInvalidParsedDicom(
+      fileName,
+      err instanceof Error ? err.message : 'Corrupted DICOM structure or unsupported encapsulated transfer syntax',
+    );
+  }
+}
+
+// Real DICOM Part 10 parser (supports .dcm files & .zip archives + multi-series grouping)
+export async function parseDicomFiles(
+  files: File[],
+  options: { anonymize?: boolean } = {},
+): Promise<{
   parsed: ParsedDicomFile[];
   duplicates: number;
   corrupted: number;
   mismatchedPatients: boolean;
   studyUids: string[];
+  seriesGroups: ParsedSeriesGroup[];
 }> {
   const rawBuffers: { name: string; bytes: Uint8Array }[] = [];
 
   for (const file of files) {
     if (file.name.toLowerCase().endsWith('.zip')) {
       try {
-        const zip = await JSZip.loadAsync(file);
+        const zipArr = await file.arrayBuffer();
+        const zip = await JSZip.loadAsync(zipArr);
         const entries = Object.values(zip.files).filter((entry) => !entry.dir);
         for (const entry of entries) {
-          if (entry.name.startsWith('__MACOSX')) continue;
+          if (entry.name.startsWith('__MACOSX') || entry.name.endsWith('DICOMDIR')) continue;
           const arr = await entry.async('uint8array');
           rawBuffers.push({ name: entry.name, bytes: arr });
         }
@@ -130,147 +373,30 @@ export async function parseDicomFiles(files: File[]): Promise<{
   const seenSop = new Set<string>();
   let duplicates = 0;
   let corrupted = 0;
+  const sessionPseudoId = `ANON-${Math.floor(100000 + Math.random() * 899999)}`;
 
   for (const item of rawBuffers) {
-    if (item.bytes.length < 132) {
+    const res = parseSingleDicomBytes(item.bytes, item.name, {
+      anonymize: options.anonymize,
+      pseudoId: sessionPseudoId,
+    });
+    if (!res.valid) {
       corrupted++;
-      parsed.push({
-        fileName: item.name,
-        valid: false,
-        error: 'File too small or invalid DICOM Part 10 preamble',
-        patientName: '',
-        patientId: '',
-        studyInstanceUid: '',
-        seriesInstanceUid: '',
-        sopInstanceUid: '',
-        modality: '',
-        bodyPart: '',
-        seriesDescription: '',
-        seriesNumber: 1,
-        instanceNumber: 1,
-        rows: 0,
-        columns: 0,
-        pixelSpacingX: 0,
-        pixelSpacingY: 0,
-        sliceThickness: 0,
-        windowWidth: 1000,
-        windowCenter: 500,
-        rescaleSlope: 1,
-        rescaleIntercept: 0,
-        orientationCosines: '1\\0\\0\\0\\1\\0',
-      });
+      parsed.push(res);
       continue;
     }
-
-    try {
-      const dataSet = dicomParser.parseDicom(item.bytes);
-      const sopUid = dataSet.string('x00080018') || `SOP-${item.name}`;
-      if (seenSop.has(sopUid)) {
-        duplicates++;
-        continue;
-      }
-      seenSop.add(sopUid);
-
-      const modality = dataSet.string('x00080060') || 'OT';
-      const rows = dataSet.uint16('x00280010') || 0;
-      const columns = dataSet.uint16('x00280011') || 0;
-      const bitsAllocated = dataSet.uint16('x00280100') || 16;
-      const pixelRep = dataSet.uint16('x00280103') || 0;
-      const slope = parseFloat(dataSet.string('x00281053') || '1') || 1;
-      const intercept = parseFloat(dataSet.string('x00281052') || '0') || 0;
-
-      const spacingStr = dataSet.string('x00280030') || '';
-      const spacingParts = spacingStr.split('\\').map((n) => parseFloat(n));
-      const pixelSpacingY = Number.isFinite(spacingParts[0]) ? spacingParts[0] : 0;
-      const pixelSpacingX = Number.isFinite(spacingParts[1]) ? spacingParts[1] : pixelSpacingY;
-
-      const wwRaw = (dataSet.string('x00281051') || '').split('\\')[0];
-      const wcRaw = (dataSet.string('x00281050') || '').split('\\')[0];
-      const windowWidth = parseFloat(wwRaw) || (modality === 'CT' ? 400 : 1200);
-      const windowCenter = parseFloat(wcRaw) || (modality === 'CT' ? 40 : 600);
-      const frameTimeMs = parseFloat(dataSet.string('x00181063') || '') || undefined;
-
-      let pixelData: Int16Array | undefined;
-      const pixelElement = dataSet.elements['x7fe00010'];
-      if (pixelElement && rows > 0 && columns > 0) {
-        const count = rows * columns;
-        pixelData = new Int16Array(count);
-        const offset = pixelElement.dataOffset;
-        const view = new DataView(item.bytes.buffer, item.bytes.byteOffset + offset, Math.min(pixelElement.length, item.bytes.byteLength - offset));
-        if (bitsAllocated === 16) {
-          for (let i = 0; i < count && i * 2 + 1 < view.byteLength; i++) {
-            const rawVal = pixelRep === 1 ? view.getInt16(i * 2, true) : view.getUint16(i * 2, true);
-            pixelData[i] = Math.round(rawVal * slope + intercept);
-          }
-        } else {
-          for (let i = 0; i < count && i < view.byteLength; i++) {
-            pixelData[i] = Math.round(view.getUint8(i) * slope + intercept);
-          }
-        }
-      }
-
-      parsed.push({
-        fileName: item.name,
-        valid: true,
-        patientName: (dataSet.string('x00100010') || 'DE-IDENTIFIED').replace(/\^/g, ' ').trim(),
-        patientId: dataSet.string('x00100020') || 'ANON-ID',
-        studyInstanceUid: dataSet.string('x0020000d') || '',
-        seriesInstanceUid: dataSet.string('x0020000e') || '',
-        sopInstanceUid: sopUid,
-        modality,
-        bodyPart: dataSet.string('x00180015') || 'GENERAL',
-        seriesDescription: dataSet.string('x0008103e') || `${modality} Series`,
-        seriesNumber: parseInt(dataSet.string('x00200011') || '1', 10) || 1,
-        instanceNumber: parseInt(dataSet.string('x00200013') || String(parsed.length + 1), 10) || parsed.length + 1,
-        rows,
-        columns,
-        pixelSpacingX,
-        pixelSpacingY,
-        sliceThickness: parseFloat(dataSet.string('x00180050') || '3') || 3,
-        windowWidth,
-        windowCenter,
-        rescaleSlope: slope,
-        rescaleIntercept: intercept,
-        trMs: parseFloat(dataSet.string('x00180080') || '') || undefined,
-        teMs: parseFloat(dataSet.string('x00180081') || '') || undefined,
-        kvp: parseFloat(dataSet.string('x00180060') || '') || undefined,
-        frameTimeMs,
-        orientationCosines: dataSet.string('x00200037') || '1\\0\\0\\0\\1\\0',
-        pixelData,
-      });
-    } catch {
-      corrupted++;
-      parsed.push({
-        fileName: item.name,
-        valid: false,
-        error: 'Corrupted DICOM structure or unsupported encapsulated transfer syntax',
-        patientName: '',
-        patientId: '',
-        studyInstanceUid: '',
-        seriesInstanceUid: '',
-        sopInstanceUid: '',
-        modality: '',
-        bodyPart: '',
-        seriesDescription: '',
-        seriesNumber: 1,
-        instanceNumber: 1,
-        rows: 0,
-        columns: 0,
-        pixelSpacingX: 0,
-        pixelSpacingY: 0,
-        sliceThickness: 0,
-        windowWidth: 1000,
-        windowCenter: 500,
-        rescaleSlope: 1,
-        rescaleIntercept: 0,
-        orientationCosines: '1\\0\\0\\0\\1\\0',
-      });
+    if (seenSop.has(res.sopInstanceUid)) {
+      duplicates++;
+      continue;
     }
+    seenSop.add(res.sopInstanceUid);
+    parsed.push(res);
   }
 
   const validFiles = parsed.filter((p) => p.valid);
   const uniquePatients = new Set(validFiles.map((p) => p.patientId).filter(Boolean));
   const uniqueStudies = Array.from(new Set(validFiles.map((p) => p.studyInstanceUid).filter(Boolean)));
+  const seriesGroups = buildSeriesVolumesFromParsedDicoms(validFiles);
 
   return {
     parsed,
@@ -278,61 +404,136 @@ export async function parseDicomFiles(files: File[]): Promise<{
     corrupted,
     mismatchedPatients: uniquePatients.size > 1,
     studyUids: uniqueStudies,
+    seriesGroups,
   };
 }
 
-// Build a real 3D Volume3D from parsed multi-slice DICOM files
-export function buildVolumeFromParsedDicoms(parsed: ParsedDicomFile[]): Volume3D | null {
-  const valid = parsed
-    .filter((p) => p.valid && p.pixelData && p.rows > 0 && p.columns > 0)
-    .sort((a, b) => a.instanceNumber - b.instanceNumber);
-  if (valid.length === 0) return null;
+function sortSeriesSlicesSpatially(instances: ParsedDicomFile[]): ParsedDicomFile[] {
+  return [...instances].sort((a, b) => {
+    if (a.spatialCoordinate !== null && b.spatialCoordinate !== null && a.spatialCoordinate !== b.spatialCoordinate) {
+      return a.spatialCoordinate - b.spatialCoordinate;
+    }
+    if (a.sliceLocation !== null && b.sliceLocation !== null && a.sliceLocation !== b.sliceLocation) {
+      return a.sliceLocation - b.sliceLocation;
+    }
+    return a.instanceNumber - b.instanceNumber;
+  });
+}
 
-  const first = valid[0];
-  const width = first.columns;
-  const height = first.rows;
-  const sameDim = valid.filter((v) => v.columns === width && v.rows === height);
-  const depth = sameDim.length;
-  const data = new Int16Array(width * height * depth);
+// Group parsed valid DICOM files by SeriesInstanceUID and construct independent spatial 3D volumes
+export function buildSeriesVolumesFromParsedDicoms(parsed: ParsedDicomFile[]): ParsedSeriesGroup[] {
+  const valid = parsed.filter((p) => p.valid && p.pixelData && p.rows > 0 && p.columns > 0);
+  if (valid.length === 0) return [];
 
-  for (let z = 0; z < depth; z++) {
-    const slice = sameDim[z].pixelData!;
-    data.set(slice, z * width * height);
+  const groupsMap = new Map<string, ParsedDicomFile[]>();
+  for (const item of valid) {
+    const key = item.seriesInstanceUid || `SER-${item.seriesNumber}-${item.modality}-${item.columns}x${item.rows}`;
+    const list = groupsMap.get(key) || [];
+    list.push(item);
+    groupsMap.set(key, list);
   }
 
-  const cosinesRaw = first.orientationCosines.split('\\').map((n) => parseFloat(n));
-  const cosines: [number, number, number, number, number, number] =
-    cosinesRaw.length === 6 && cosinesRaw.every(Number.isFinite)
-      ? [cosinesRaw[0], cosinesRaw[1], cosinesRaw[2], cosinesRaw[3], cosinesRaw[4], cosinesRaw[5]]
-      : [1, 0, 0, 0, 1, 0];
+  const out: ParsedSeriesGroup[] = [];
+  for (const [seriesUid, items] of groupsMap.entries()) {
+    const sorted = sortSeriesSlicesSpatially(items);
+    const first = sorted[0];
+    const width = first.columns;
+    const height = first.rows;
+    const sameDim = sorted.filter((v) => v.columns === width && v.rows === height);
 
-  const calibrated = first.pixelSpacingX > 0 && first.pixelSpacingY > 0;
+    // Flatten multi-frame slices if present
+    const frames: Int16Array[] = [];
+    for (const s of sameDim) {
+      if (s.pixelData) frames.push(s.pixelData);
+      if (s.extraFrames) {
+        for (const ef of s.extraFrames) {
+          if (ef.length === width * height) frames.push(ef);
+        }
+      }
+    }
+    const depth = frames.length;
+    if (depth === 0) continue;
 
-  return {
-    id: first.studyInstanceUid || `uploaded-${Date.now()}`,
-    width,
-    height,
-    depth,
-    data,
-    modality: first.modality,
-    isCT: first.modality === 'CT',
-    pixelSpacingX: calibrated ? first.pixelSpacingX : 1,
-    pixelSpacingY: calibrated ? first.pixelSpacingY : 1,
-    sliceThickness: first.sliceThickness || 3,
-    calibrated,
-    defaultWW: first.windowWidth,
-    defaultWL: first.windowCenter,
-    orientationCosines: cosines,
-    sourceLabel: `Uploaded DICOM (${depth} slice${depth > 1 ? 's' : ''})`,
-    frameTimeMs: first.frameTimeMs,
-    hasPetSuvTags: false,
-  };
+    const data = new Int16Array(width * height * depth);
+    for (let z = 0; z < depth; z++) {
+      data.set(frames[z], z * width * height);
+    }
+
+    // Compute actual inter-slice spacing when multiple spatial coordinates exist
+    let computedSpacingZ = first.sliceThickness || 3;
+    if (sameDim.length >= 2 && sameDim[0].spatialCoordinate !== null && sameDim[1].spatialCoordinate !== null) {
+      const delta = Math.abs(sameDim[1].spatialCoordinate - sameDim[0].spatialCoordinate);
+      if (delta > 0.05 && delta < 50) computedSpacingZ = delta;
+    }
+
+    const cosinesRaw = first.orientationCosines.split('\\').map((n) => parseFloat(n));
+    const cosines: [number, number, number, number, number, number] =
+      cosinesRaw.length === 6 && cosinesRaw.every(Number.isFinite)
+        ? [cosinesRaw[0], cosinesRaw[1], cosinesRaw[2], cosinesRaw[3], cosinesRaw[4], cosinesRaw[5]]
+        : [1, 0, 0, 0, 1, 0];
+
+    const calibrated = first.pixelSpacingX > 0 && first.pixelSpacingY > 0;
+    const plane = inferPlaneFromCosines(first.orientationCosines);
+
+    const volume: Volume3D = {
+      id: `${first.studyInstanceUid || 'study'}::${seriesUid}`,
+      width,
+      height,
+      depth,
+      data,
+      modality: first.modality,
+      isCT: first.modality === 'CT',
+      pixelSpacingX: calibrated ? first.pixelSpacingX : 1,
+      pixelSpacingY: calibrated ? first.pixelSpacingY : 1,
+      sliceThickness: computedSpacingZ,
+      calibrated,
+      defaultWW: first.windowWidth,
+      defaultWL: first.windowCenter,
+      orientationCosines: cosines,
+      sourceLabel: `Real DICOM (${depth} slice${depth > 1 ? 's' : ''})`,
+      frameTimeMs: first.frameTimeMs,
+      hasPetSuvTags: false,
+      photometricInterpretation: first.photometricInterpretation,
+      transferSyntaxUid: first.transferSyntaxUid,
+      studyDate: first.studyDate,
+      studyDescription: first.studyDescription,
+      imagePositionPatient: first.imagePositionPatient,
+      seriesInstanceUid: seriesUid,
+      isRealDicom: true,
+    };
+
+    out.push({
+      seriesInstanceUid: seriesUid,
+      seriesNumber: first.seriesNumber,
+      seriesDescription: first.seriesDescription,
+      modality: first.modality,
+      plane,
+      sliceCount: depth,
+      rows: height,
+      columns: width,
+      transferSyntaxUid: first.transferSyntaxUid,
+      photometricInterpretation: first.photometricInterpretation,
+      volume,
+      instances: sameDim,
+    });
+  }
+
+  return out.sort((a, b) => a.seriesNumber - b.seriesNumber);
+}
+
+// Backward-compatible builder returning primary volume
+export function buildVolumeFromParsedDicoms(parsed: ParsedDicomFile[]): Volume3D | null {
+  const groups = buildSeriesVolumesFromParsedDicoms(parsed);
+  return groups[0]?.volume ?? null;
 }
 
 // Memoized cache for calibrated synthetic 3D volumes
 const syntheticVolumeCache = new Map<string, Volume3D>();
 
-export function getOrBuildVolume(volumeProfile: string, studyUid?: string | null): Volume3D {
+export function getOrBuildVolume(volumeProfile: string, studyUid?: string | null, seriesUid?: string | null): Volume3D {
+  if (studyUid && seriesUid && uploadedSeriesVolumeRegistry.has(`${studyUid}::${seriesUid}`)) {
+    return uploadedSeriesVolumeRegistry.get(`${studyUid}::${seriesUid}`)!;
+  }
   if (studyUid && uploadedVolumeRegistry.has(studyUid)) {
     return uploadedVolumeRegistry.get(studyUid)!;
   }
@@ -866,7 +1067,7 @@ export function renderSliceToImageData(
   windowWidth: number,
   windowCenter: number,
   invert: boolean,
-  settings: Partial<ImageDisplaySettings> = {},
+  settings: Partial<ImageDisplaySettings> & { photometricInterpretation?: string } = {},
 ): ImageData {
   const colorMap = settings.colorMap ?? 'grayscale';
   const lutMode = settings.lutMode ?? 'voi_linear';
@@ -874,6 +1075,7 @@ export function renderSliceToImageData(
   const brightness = settings.brightness ?? 0;
   const contrast = settings.contrast ?? 1.0;
   const shutter = settings.shutter ?? 'none';
+  const isMonochrome1 = (settings.photometricInterpretation || '').toUpperCase() === 'MONOCHROME1';
 
   const values =
     settings.edgeEnhance || settings.noiseReduce
@@ -927,7 +1129,8 @@ export function renderSliceToImageData(
       norm = (norm - 0.5) * contrast + 0.5 + brightness / 255;
       norm = Math.max(0, Math.min(1, norm));
     }
-    if (invert) norm = 1 - norm;
+    // MONOCHROME1 natively maps minimum pixel values to white; combine cleanly with user invert toggle
+    if (isMonochrome1 ? !invert : invert) norm = 1 - norm;
 
     const [r, g, b] = applyColorMap(norm, colorMap);
     const p = i * 4;

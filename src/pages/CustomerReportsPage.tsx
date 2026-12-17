@@ -1,14 +1,16 @@
 // src/pages/CustomerReportsPage.tsx
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   CalendarPlus,
   Download,
   Eye,
   FileText,
+  LayoutGrid,
   Search,
   ShieldCheck,
 } from 'lucide-react';
+import { DoctorImageReviewDrawer } from '../components/DoctorImageReviewDrawer';
 import { PortalLayout } from '../components/PortalLayout';
 import { useAuth } from '../context/AuthContext';
 import { authFetch } from '../lib/firebase';
@@ -25,6 +27,8 @@ export function CustomerReportsPage() {
   const [modalityFilter, setModalityFilter] = useState<string>('ALL');
   const [query, setQuery] = useState('');
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
+  const [selectedReviewOrder, setSelectedReviewOrder] = useState<OrderRecord | null>(null);
+  const reviewRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -152,6 +156,16 @@ export function CustomerReportsPage() {
           </div>
         </div>
 
+        {selectedReviewOrder && (
+          <div ref={reviewRef}>
+            <DoctorImageReviewDrawer
+              order={selectedReviewOrder}
+              mode="customer"
+              onClose={() => setSelectedReviewOrder(null)}
+            />
+          </div>
+        )}
+
         {/* Reports Table */}
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <div className="overflow-x-auto">
@@ -170,8 +184,18 @@ export function CustomerReportsPage() {
               <tbody className="divide-y divide-slate-100">
                 {filtered.map((ord) => {
                   const isReady = Boolean(ord.reportId) || ['Delivered', 'Report Ready', 'Signed'].includes(ord.status);
+                  const isSelected = selectedReviewOrder?.id === ord.id;
                   return (
-                    <tr key={ord.id} className="hover:bg-slate-50/80 transition-colors">
+                    <tr
+                      key={ord.id}
+                      onClick={() => {
+                        setSelectedReviewOrder(ord);
+                        window.setTimeout(() => {
+                          reviewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                        }, 60);
+                      }}
+                      className={`cursor-pointer transition-colors ${isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50/80'}`}
+                    >
                       <td className="py-3.5 px-4 font-mono font-bold text-[#061E30] tabular-nums">
                         <div>{ord.accessionNumber}</div>
                         <div className="text-[11px] font-normal text-slate-400 mt-0.5">
@@ -203,8 +227,25 @@ export function CustomerReportsPage() {
                           </div>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 text-right">
+                      <td className="py-3.5 px-4 text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedReviewOrder(ord);
+                              window.setTimeout(() => {
+                                reviewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                              }, 60);
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg border font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
+                              isSelected
+                                ? 'bg-[#087CF0] border-[#087CF0] text-white'
+                                : 'border-slate-200 hover:border-[#087CF0] text-[#061E30]'
+                            }`}
+                          >
+                            <LayoutGrid className="w-3.5 h-3.5" />
+                            <span>Preview</span>
+                          </button>
                           {ord.studyId && (
                             <button
                               type="button"

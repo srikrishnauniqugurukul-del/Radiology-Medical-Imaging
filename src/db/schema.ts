@@ -114,8 +114,10 @@ export const studies = pgTable('studies', {
   studyInstanceUid: text('study_instance_uid').notNull().unique(),
   seriesCount: integer('series_count').notNull().default(1),
   instanceCount: integer('instance_count').notNull().default(28),
-  volumeProfile: text('volume_profile').notNull().default('mri_brain_t2'), // synthetic calibrated volume profile or uploaded_dicom
+  volumeProfile: text('volume_profile').notNull().default('mri_brain_t2'), // synthetic calibrated volume profile or real_dicom
   dicomValidated: boolean('dicom_validated').notNull().default(true),
+  isAnonymized: boolean('is_anonymized').notNull().default(false),
+  transferSyntaxUid: text('transfer_syntax_uid').notNull().default(''),
   validationNotes: text('validation_notes').notNull().default('Validated DICOM Part 10 metadata'),
   metadataJson: text('metadata_json').notNull().default('{}'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
@@ -142,6 +144,42 @@ export const series = pgTable('series', {
   tiMs: integer('ti_ms'),
   kvp: integer('kvp'),
   orientationCosines: text('orientation_cosines').notNull().default('1\\0\\0\\0\\1\\0'),
+  transferSyntaxUid: text('transfer_syntax_uid').notNull().default('1.2.840.10008.1.2.1'),
+  photometricInterpretation: text('photometric_interpretation').notNull().default('MONOCHROME2'),
+  isRealDicom: boolean('is_real_dicom').notNull().default(false),
+  studyDateDicom: text('study_date_dicom').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const dicomInstances = pgTable('dicom_instances', {
+  id: serial('id').primaryKey(),
+  studyId: integer('study_id')
+    .references(() => studies.id, { onDelete: 'cascade' })
+    .notNull(),
+  seriesId: integer('series_id')
+    .references(() => series.id, { onDelete: 'cascade' })
+    .notNull(),
+  sopInstanceUid: text('sop_instance_uid').notNull(),
+  instanceNumber: integer('instance_number').notNull().default(1),
+  sliceLocation: doublePrecision('slice_location'),
+  imagePositionPatient: text('image_position_patient').notNull().default(''),
+  imageOrientationPatient: text('image_orientation_patient').notNull().default('1\\0\\0\\0\\1\\0'),
+  transferSyntaxUid: text('transfer_syntax_uid').notNull().default('1.2.840.10008.1.2.1'),
+  photometricInterpretation: text('photometric_interpretation').notNull().default('MONOCHROME2'),
+  rows: integer('rows').notNull().default(0),
+  columns: integer('columns').notNull().default(0),
+  bitsAllocated: integer('bits_allocated').notNull().default(16),
+  numberOfFrames: integer('number_of_frames').notNull().default(1),
+  pixelSpacingX: doublePrecision('pixel_spacing_x').notNull().default(1),
+  pixelSpacingY: doublePrecision('pixel_spacing_y').notNull().default(1),
+  sliceThickness: doublePrecision('slice_thickness').notNull().default(1),
+  fileName: text('file_name').notNull().default(''),
+  fileSizeBytes: integer('file_size_bytes').notNull().default(0),
+  sha256Hash: text('sha256_hash').notNull().default(''),
+  storageKey: text('storage_key').notNull(),
+  encryptionIv: text('encryption_iv').notNull(),
+  encryptionAuthTag: text('encryption_auth_tag').notNull(),
+  isAnonymized: boolean('is_anonymized').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

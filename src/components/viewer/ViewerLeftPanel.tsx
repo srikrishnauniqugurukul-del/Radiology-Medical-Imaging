@@ -34,6 +34,8 @@ interface ViewerLeftPanelProps {
   patient: { fullName: string; patientCode: string; age: number; sex: string };
   order: OrderRecord;
   seriesList: SeriesRecord[];
+  seriesVolumes?: Record<string, Volume3D>;
+  isDemoVolume?: boolean;
   activeSeriesIdx: number;
   onSelectSeries: (idx: number, plane: PlaneType) => void;
   priorStudies: PriorStudyItem[];
@@ -61,7 +63,16 @@ function SeriesThumbCanvas({
     c.height = slice.rows;
     const ctx = c.getContext('2d');
     if (!ctx) return;
-    const img = renderSliceToImageData(ctx, slice.values, slice.cols, slice.rows, volume.defaultWW, volume.defaultWL, false);
+    const img = renderSliceToImageData(
+      ctx,
+      slice.values,
+      slice.cols,
+      slice.rows,
+      volume.defaultWW,
+      volume.defaultWL,
+      false,
+      { photometricInterpretation: volume.photometricInterpretation },
+    );
     ctx.putImageData(img, 0, 0);
   }, [volume, plane]);
   return <canvas ref={ref} className="w-full h-full object-contain" />;
@@ -76,6 +87,8 @@ export function ViewerLeftPanel({
   patient,
   order,
   seriesList,
+  seriesVolumes,
+  isDemoVolume,
   activeSeriesIdx,
   onSelectSeries,
   priorStudies,
@@ -215,6 +228,12 @@ export function ViewerLeftPanel({
                     {seriesList.length} · Images : {order.imageCount}
                   </span>
                 </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Source :</span>
+                  <span className={`font-mono ${isDemoVolume ? 'text-amber-300' : 'text-emerald-400'}`}>
+                    {isDemoVolume ? 'Demo Volume' : 'Real DICOM'}
+                  </span>
+                </div>
               </div>
             )}
           </div>
@@ -238,6 +257,7 @@ export function ViewerLeftPanel({
                 {seriesList.map((s, idx) => {
                   const plane = (s.plane as PlaneType) || 'Axial';
                   const active = idx === activeSeriesIdx && !is3DActive;
+                  const thumbVolume = seriesVolumes?.[s.seriesInstanceUid] || volume;
                   return (
                     <button
                       key={s.id}
@@ -255,7 +275,7 @@ export function ViewerLeftPanel({
                       }`}
                     >
                       <div className="w-14 h-14 rounded-lg bg-black border border-white/10 overflow-hidden shrink-0">
-                        <SeriesThumbCanvas volume={volume} plane={plane} />
+                        <SeriesThumbCanvas volume={thumbVolume} plane={plane} />
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="text-xs font-semibold text-white truncate">{s.seriesDescription}</div>

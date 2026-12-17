@@ -8,15 +8,17 @@ import {
   CheckCircle2,
   Eye,
   FileCheck2,
+  ShieldCheck,
   UploadCloud,
 } from 'lucide-react';
 import { PortalLayout } from '../components/PortalLayout';
 import { authFetch } from '../lib/firebase';
 import {
-  buildVolumeFromParsedDicoms,
   parseDicomFiles,
+  registerUploadedSeriesVolume,
   registerUploadedVolume,
   type ParsedDicomFile,
+  type ParsedSeriesGroup,
 } from '../lib/dicomEngine';
 
 const MODALITIES = ['MRI', 'CT', 'X-Ray', 'USG', 'Mammography', 'PET-CT', 'Angiography', 'Fluoroscopy'];
@@ -48,7 +50,10 @@ export function NewOrderWizardPage() {
 
   // Step 3 & 4: Real DICOM Part 10 parsing & validation
   const [parsing, setParsing] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [anonymizeOnImport, setAnonymizeOnImport] = useState(false);
   const [parsedFiles, setParsedFiles] = useState<ParsedDicomFile[]>([]);
+  const [seriesGroups, setSeriesGroups] = useState<ParsedSeriesGroup[]>([]);
   const [validationStats, setValidationStats] = useState({
     duplicates: 0,
     corrupted: 0,
@@ -72,8 +77,9 @@ export function NewOrderWizardPage() {
     setUseSyntheticDemoDicom(false);
     try {
       const files = Array.from(fileList);
-      const res = await parseDicomFiles(files);
+      const res = await parseDicomFiles(files, { anonymize: anonymizeOnImport });
       setParsedFiles(res.parsed);
+      setSeriesGroups(res.seriesGroups);
       setValidationStats({
         duplicates: res.duplicates,
         corrupted: res.corrupted,
@@ -83,14 +89,29 @@ export function NewOrderWizardPage() {
 
       const firstValid = res.parsed.find((p) => p.valid);
       if (firstValid) {
-        if (!patientName && firstValid.patientName) setPatientName(firstValid.patientName);
-        if (!patientCode && firstValid.patientId) setPatientCode(firstValid.patientId);
+        if (anonymizeOnImport) {
+          setPatientName(firstValid.patientName || 'ANON PATIENT');
+          setPatientCode(firstValid.patientId || `ANON-${Math.floor(100000 + Math.random() * 899999)}`);
+          setDob('1900-01-01');
+        } else {
+          if (!patientName && firstValid.patientName) setPatientName(firstValid.patientName);
+          if (!patientCode && firstValid.patientId) setPatientCode(firstValid.patientId);
+        }
         if (firstValid.modality) {
-          const mapped = firstValid.modality === 'MR' ? 'MRI' : firstValid.modality === 'DX' || firstValid.modality === 'CR' ? 'X-Ray' : firstValid.modality;
+          const mapped =
+            firstValid.modality === 'MR'
+              ? 'MRI'
+              : firstValid.modality === 'DX' || firstValid.modality === 'CR'
+                ? 'X-Ray'
+                : firstValid.modality;
           setModality(mapped);
         }
-        if (firstValid.bodyPart) setBodyPart(firstValid.bodyPart);
-        if (firstValid.seriesDescription) setStudyDescription(`${firstValid.modality} ${firstValid.seriesDescription}`);
+        if (firstValid.bodyPart && firstValid.bodyPart !== 'GENERAL') setBodyPart(firstValid.bodyPart);
+        if (firstValid.studyDescription) {
+          setStudyDescription(firstValid.studyDescription);
+        } else if (firstValid.seriesDescription) {
+          setStudyDescription(`${firstValid.modality} ${firstValid.seriesDescription}`);
+        }
       }
       setStep(4);
     } catch {
@@ -103,44 +124,41 @@ export function NewOrderWizardPage() {
   const validDicoms = parsedFiles.filter((p) => p.valid);
 
   const handleSubmitOrder = async () => {
+    if (!useSyntheticDemoDicom && validDicoms.length === 0) {
+      setError('Upload and validate real DICOM (.dcm / .zip) files or explicitly select the demo volume before submitting.');
+      return;
+    }
     setSubmitting(true);
     setError(null);
-    setUploadProgress(20);
+    setUploadProgress(15);
     try {
+      const hasRealDicoms = validDicoms.length > 0 && !useSyntheticDemoDicom;
       const studyUid =
         validationStats.studyUids[0] || `1.2.826.0.1.3680043.10.9002.${Date.now()}`;
 
-      // If real DICOM files with pixel data were uploaded, build & register the 3D volume for instant viewing
-      if (validDicoms.length > 0) {
-        const vol = buildVolumeFromParsedDicoms(validDicoms);
-        if (vol) {
-          registerUploadedVolume(studyUid, vol);
-        }
-      }
-
-      setUploadProgress(60);
-
       const uploadedSeries =
-        validDicoms.length > 0
-          ? [
-              {
-                seriesNumber: validDicoms[0].seriesNumber,
-                seriesDescription: validDicoms[0].seriesDescription,
-                seriesInstanceUid: validDicoms[0].seriesInstanceUid || `${studyUid}.1`,
-                plane: 'Axial',
-                instanceCount: validDicoms.length,
-                sliceThickness: validDicoms[0].sliceThickness,
-                pixelSpacingX: validDicoms[0].pixelSpacingX || 0.5,
-                pixelSpacingY: validDicoms[0].pixelSpacingY || 0.5,
-                windowWidth: validDicoms[0].windowWidth,
-                windowCenter: validDicoms[0].windowCenter,
-                trMs: validDicoms[0].trMs,
-                teMs: validDicoms[0].teMs,
-                kvp: validDicoms[0].kvp,
-                orientationCosines: validDicoms[0].orientationCosines,
-              },
-            ]
+        hasRealDicoms && seriesGroups.length > 0
+          ? seriesGroups.map((g) => ({
+              seriesNumber: g.seriesNumber,
+              seriesDescription: g.seriesDescription,
+              seriesInstanceUid: g.seriesInstanceUid,
+              plane: g.plane,
+              instanceCount: g.sliceCount,
+              sliceThickness: g.volume.sliceThickness,
+              pixelSpacingX: g.volume.pixelSpacingX,
+              pixelSpacingY: g.volume.pixelSpacingY,
+              windowWidth: Math.round(g.volume.defaultWW),
+              windowCenter: Math.round(g.volume.defaultWL),
+              trMs: g.instances[0]?.trMs,
+              teMs: g.instances[0]?.teMs,
+              kvp: g.instances[0]?.kvp,
+              orientationCosines: g.volume.orientationCosines.join('\\'),
+            }))
           : undefined;
+
+      const totalInstances = hasRealDicoms
+        ? seriesGroups.reduce((sum, g) => sum + g.sliceCount, 0) || validDicoms.length
+        : 32;
 
       const res = await authFetch('/api/orders', {
         method: 'POST',
@@ -163,20 +181,59 @@ export function NewOrderWizardPage() {
           priority,
           previousStudyRef,
           studyInstanceUid: studyUid,
-          imageCount: validDicoms.length > 0 ? validDicoms.length : 32,
+          imageCount: totalInstances,
           uploadedSeries,
-          validationNotes:
-            validDicoms.length > 0
-              ? `Parsed ${validDicoms.length} valid DICOM Part 10 instances (${validationStats.duplicates} duplicates skipped, ${validationStats.corrupted} invalid)`
-              : 'Synthetic de-identified demonstration volume attached for testing',
+          awaitingDicomUpload: hasRealDicoms,
+          isAnonymized: anonymizeOnImport,
+          transferSyntaxUid: validDicoms[0]?.transferSyntaxUid || '',
+          validationNotes: hasRealDicoms
+            ? `Validating ${validDicoms.length} real DICOM instances across ${seriesGroups.length} series`
+            : 'Synthetic de-identified demonstration volume attached for testing',
         }),
       });
 
-      setUploadProgress(95);
+      setUploadProgress(45);
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to submit order');
+        throw new Error(data.error || 'Failed to create study order');
       }
+
+      if (hasRealDicoms) {
+        const form = new FormData();
+        form.append('anonymized', String(anonymizeOnImport));
+        let appended = 0;
+        for (const inst of validDicoms) {
+          if (inst.rawBytes && inst.rawBytes.byteLength > 0) {
+            const safeName = inst.fileName.split('/').pop() || `slice_${appended + 1}.dcm`;
+            const copyBuf = new Uint8Array(inst.rawBytes.byteLength);
+            copyBuf.set(inst.rawBytes);
+            form.append('files', new Blob([copyBuf.buffer], { type: 'application/dicom' }), safeName);
+            appended++;
+          }
+        }
+        if (appended === 0) {
+          throw new Error('No raw DICOM pixel buffers found to persist.');
+        }
+
+        setUploadProgress(70);
+        const upRes = await authFetch(`/api/studies/${data.study.id}/upload-dicom`, {
+          method: 'POST',
+          body: form,
+        });
+        const upData = await upRes.json();
+        if (!upRes.ok) {
+          throw new Error(upData.error || 'Server rejected DICOM binary verification.');
+        }
+
+        // Register all grouped series volumes into client session cache for instant launch
+        for (const grp of seriesGroups) {
+          registerUploadedSeriesVolume(studyUid, grp.seriesInstanceUid, grp.volume);
+        }
+        if (seriesGroups[0]) {
+          registerUploadedVolume(studyUid, seriesGroups[0].volume);
+        }
+      }
+
       setUploadProgress(100);
       setCreatedResult({
         orderId: data.order.id,
@@ -484,7 +541,42 @@ export function NewOrderWizardPage() {
             {step === 3 && (
               <div className="space-y-4">
                 <h2 className="font-display font-bold text-base text-[#061E30]">Step 3 · Upload DICOM Study</h2>
-                <label className="block border-2 border-dashed border-[#087CF0]/40 hover:border-[#087CF0] rounded-xl p-10 text-center bg-blue-50/30 transition-colors cursor-pointer">
+
+                <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
+                  <div className="flex items-center gap-2.5">
+                    <ShieldCheck className="w-5 h-5 text-[#087CF0] shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold text-slate-800">Anonymize Patient PHI Before Upload (Testing Mode)</div>
+                      <p className="text-[11px] text-slate-500">
+                        Scrubs Patient Name, ID, Birth Date, Institution &amp; Physician inside local .dcm headers before transmission.
+                      </p>
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={anonymizeOnImport}
+                    onChange={(e) => setAnonymizeOnImport(e.target.checked)}
+                    className="w-4 h-4 accent-[#087CF0]"
+                  />
+                </label>
+
+                <label
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragActive(false);
+                    handleFileSelection(e.dataTransfer.files);
+                  }}
+                  className={`block border-2 border-dashed rounded-xl p-10 text-center transition-colors cursor-pointer ${
+                    dragActive
+                      ? 'border-[#087CF0] bg-blue-50/70'
+                      : 'border-[#087CF0]/40 hover:border-[#087CF0] bg-blue-50/30'
+                  }`}
+                >
                   <input
                     type="file"
                     multiple
@@ -494,10 +586,12 @@ export function NewOrderWizardPage() {
                   />
                   <UploadCloud className="w-10 h-10 text-[#087CF0] mx-auto mb-3" />
                   <div className="font-display font-bold text-sm text-[#061E30]">
-                    {parsing ? 'Parsing DICOM Part 10 Metadata...' : 'Drag & drop DICOM (.dcm) files or .zip archives, or click to browse'}
+                    {parsing
+                      ? 'Decoding & Validating Real DICOM Part 10 Pixel Data...'
+                      : 'Drag & drop DICOM (.dcm) files or .zip study archives, or click to browse'}
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
-                    Supports multi-series CT, MRI, X-Ray, Mammography, Ultrasound, and PET-CT DICOM files.
+                    Supports multi-series CT, MRI, and X-Ray (.dcm / .zip) across Uncompressed, RLE Lossless, JPEG Baseline, and JPEG Lossless Transfer Syntaxes.
                   </p>
                 </label>
 
@@ -525,13 +619,13 @@ export function NewOrderWizardPage() {
             {/* STEP 4 — Validation */}
             {step === 4 && (
               <div className="space-y-4">
-                <h2 className="font-display font-bold text-base text-[#061E30]">Step 4 · DICOM Metadata Validation</h2>
+                <h2 className="font-display font-bold text-base text-[#061E30]">Step 4 · DICOM Metadata &amp; Series Validation</h2>
 
                 {useSyntheticDemoDicom && parsedFiles.length === 0 ? (
                   <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
                     <div className="font-bold flex items-center gap-1.5">
                       <FileCheck2 className="w-4 h-4 text-[#10B981]" />
-                      <span>De-identified Calibrated 3D Volume Selected</span>
+                      <span>De-identified Calibrated 3D Demo Volume Selected</span>
                     </div>
                     <p>
                       Modality: <strong>{modality}</strong> · Plane: <strong>Axial / Sagittal / Coronal MPR Ready</strong> ·
@@ -540,10 +634,14 @@ export function NewOrderWizardPage() {
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                       <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
                         <div className="text-lg font-bold text-[#10B981] tabular-nums">{validDicoms.length}</div>
                         <div className="text-[11px] text-slate-500">Valid Instances</div>
+                      </div>
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="text-lg font-bold text-[#087CF0] tabular-nums">{seriesGroups.length}</div>
+                        <div className="text-[11px] text-slate-500">Grouped Series</div>
                       </div>
                       <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
                         <div className="text-lg font-bold text-amber-600 tabular-nums">{validationStats.duplicates}</div>
@@ -568,6 +666,38 @@ export function NewOrderWizardPage() {
                       </div>
                     )}
 
+                    {/* Grouped Series Summary */}
+                    {seriesGroups.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          Detected DICOM Series (Spatially Sorted)
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {seriesGroups.map((sg) => (
+                            <div
+                              key={sg.seriesInstanceUid}
+                              className="p-3 rounded-lg border border-slate-200 bg-slate-50 text-xs space-y-1"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-[#061E30] truncate">
+                                  S{sg.seriesNumber}: {sg.seriesDescription}
+                                </span>
+                                <span className="font-mono text-[#087CF0] font-semibold shrink-0">
+                                  {sg.modality} · {sg.sliceCount} slices
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-600 font-mono">
+                                {sg.columns}×{sg.rows} · {sg.volume.pixelSpacingX.toFixed(2)}×{sg.volume.pixelSpacingY.toFixed(2)}mm · Thk {sg.volume.sliceThickness.toFixed(1)}mm
+                              </div>
+                              <div className="text-[10px] text-slate-500 font-mono truncate">
+                                TS: {sg.transferSyntaxUid} · {sg.photometricInterpretation}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="max-h-56 overflow-y-auto border border-slate-200 rounded-lg">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-slate-50 border-b border-slate-200">
@@ -575,24 +705,26 @@ export function NewOrderWizardPage() {
                             <th className="py-2 px-3">File</th>
                             <th className="py-2 px-3">Modality</th>
                             <th className="py-2 px-3">Matrix</th>
-                            <th className="py-2 px-3">Pixel Spacing</th>
+                            <th className="py-2 px-3">Transfer Syntax</th>
                             <th className="py-2 px-3">Validation</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {parsedFiles.slice(0, 20).map((f, i) => (
+                          {parsedFiles.slice(0, 30).map((f, i) => (
                             <tr key={i}>
-                              <td className="py-2 px-3 font-mono truncate max-w-[180px]">{f.fileName}</td>
+                              <td className="py-2 px-3 font-mono truncate max-w-[160px]">{f.fileName}</td>
                               <td className="py-2 px-3">{f.modality || '—'}</td>
                               <td className="py-2 px-3 font-mono">
                                 {f.rows ? `${f.columns}×${f.rows}` : '—'}
                               </td>
-                              <td className="py-2 px-3 font-mono">
-                                {f.pixelSpacingX ? `${f.pixelSpacingX.toFixed(2)}mm` : 'Uncalibrated'}
+                              <td className="py-2 px-3 font-mono text-[11px] truncate max-w-[160px]">
+                                {f.transferSyntaxName || f.transferSyntaxUid || '—'}
                               </td>
                               <td className="py-2 px-3">
                                 {f.valid ? (
-                                  <span className="text-[#10B981] font-semibold">Valid DICOM</span>
+                                  <span className="text-[#10B981] font-semibold">
+                                    Valid {f.anonymized ? '(Anonymized)' : ''}
+                                  </span>
                                 ) : (
                                   <span className="text-[#EF4444] font-semibold">{f.error}</span>
                                 )}

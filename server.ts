@@ -3,13 +3,15 @@ import crypto from 'crypto';
 import os from 'os';
 import path from 'path';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { desc, eq, or, sql } from 'drizzle-orm';
+import multer from 'multer';
+import { asc, desc, eq, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
   appointments,
   auditLogs,
   branches,
   devices,
+  dicomInstances,
   invoices,
   measurements,
   notifications,
@@ -25,6 +27,11 @@ import {
   templates,
   users,
 } from './src/db/schema.ts';
+import {
+  readEncryptedDicomInstance,
+  validateDicomBufferOnServer,
+  writeEncryptedDicomInstance,
+} from './src/lib/dicomServerStore.ts';
 import { ensureSeeded } from './src/db/seed.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 
@@ -62,6 +69,14 @@ const RADIOLOGIST_ROLES = new Set(['Radiologist', 'Senior Radiologist', 'Quality
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '10mb' }));
+
+const uploadDicomMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 40 * 1024 * 1024, // 40 MB per DICOM slice/frame
+    files: 200,
+  },
+});
 
 // Sync authenticated Firebase user into PostgreSQL and attach req.dbUser
 async function attachDbUser(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
@@ -598,6 +613,7 @@ app.post('/api/orders', async (req: AuthRequest, res: Response) => {
       .returning();
 
     const imageCount = Math.max(1, Number(body.imageCount) || 32);
+    const awaitingDicomUpload = Boolean(body.awaitingDicomUpload);
 
     const [createdOrder] = await db
       .insert(orders)
@@ -615,7 +631,7 @@ app.post('/api/orders', async (req: AuthRequest, res: Response) => {
         indication: String(body.indication ?? ''),
         contrastInfo: String(body.contrastInfo ?? 'Plain / Non-Contrast'),
         priority,
-        status: 'Queued',
+        status: awaitingDicomUpload ? 'Uploading' : 'Queued',
         reportStatus: 'Pending',
         imageCount,
         previousStudyRef: String(body.previousStudyRef ?? ''),
@@ -627,8 +643,9 @@ app.post('/api/orders', async (req: AuthRequest, res: Response) => {
       String(body.studyInstanceUid ?? '').trim() ||
       `1.2.826.0.1.3680043.10.9002.${createdOrder.id}.${Date.now()}`;
 
-    const volumeProfile =
-      modality === 'CT'
+    const volumeProfile = awaitingDicomUpload
+      ? 'real_dicom'
+      : modality === 'CT'
         ? bodyPart.toLowerCase().includes('chest')
           ? 'ct_chest_hrct'
           : 'ct_brain_plain'
@@ -646,8 +663,12 @@ app.post('/api/orders', async (req: AuthRequest, res: Response) => {
         seriesCount: Array.isArray(body.uploadedSeries) && body.uploadedSeries.length > 0 ? body.uploadedSeries.length : 3,
         instanceCount: imageCount,
         volumeProfile,
-        dicomValidated: true,
-        validationNotes: String(body.validationNotes ?? 'Validated DICOM upload and study metadata'),
+        dicomValidated: !awaitingDicomUpload,
+        isAnonymized: Boolean(body.isAnonymized),
+        transferSyntaxUid: String(body.transferSyntaxUid ?? ''),
+        validationNotes: awaitingDicomUpload
+          ? 'Pending server-side DICOM Part 10 verification'
+          : String(body.validationNotes ?? 'Validated DICOM upload and study metadata'),
         metadataJson: JSON.stringify(body.dicomMetadata ?? { uploadedBy: dbUser.email }),
       })
       .returning();
@@ -918,7 +939,7 @@ app.get('/api/studies/:studyId', async (req: AuthRequest, res: Response) => {
       return;
     }
 
-    const [seriesRows, measurementRows, priorStudies] = await Promise.all([
+    const [seriesRows, measurementRows, priorStudies, instanceRows] = await Promise.all([
       db.select().from(series).where(eq(series.studyId, study.id)).orderBy(series.seriesNumber),
       db.select().from(measurements).where(eq(measurements.studyId, study.id)).orderBy(desc(measurements.createdAt)),
       db
@@ -926,7 +947,42 @@ app.get('/api/studies/:studyId', async (req: AuthRequest, res: Response) => {
         .from(orders)
         .innerJoin(studies, eq(studies.orderId, orders.id))
         .where(eq(orders.patientId, ordInfo.patient.id)),
+      db
+        .select({
+          id: dicomInstances.id,
+          studyId: dicomInstances.studyId,
+          seriesId: dicomInstances.seriesId,
+          sopInstanceUid: dicomInstances.sopInstanceUid,
+          instanceNumber: dicomInstances.instanceNumber,
+          sliceLocation: dicomInstances.sliceLocation,
+          imagePositionPatient: dicomInstances.imagePositionPatient,
+          imageOrientationPatient: dicomInstances.imageOrientationPatient,
+          transferSyntaxUid: dicomInstances.transferSyntaxUid,
+          photometricInterpretation: dicomInstances.photometricInterpretation,
+          rows: dicomInstances.rows,
+          columns: dicomInstances.columns,
+          bitsAllocated: dicomInstances.bitsAllocated,
+          numberOfFrames: dicomInstances.numberOfFrames,
+          pixelSpacingX: dicomInstances.pixelSpacingX,
+          pixelSpacingY: dicomInstances.pixelSpacingY,
+          sliceThickness: dicomInstances.sliceThickness,
+          fileName: dicomInstances.fileName,
+          fileSizeBytes: dicomInstances.fileSizeBytes,
+          sha256Hash: dicomInstances.sha256Hash,
+          isAnonymized: dicomInstances.isAnonymized,
+        })
+        .from(dicomInstances)
+        .where(eq(dicomInstances.studyId, study.id))
+        .orderBy(asc(dicomInstances.seriesId), asc(dicomInstances.instanceNumber)),
     ]);
+
+    await logAudit(
+      dbUser,
+      'DICOM_STUDY_ACCESSED',
+      'study',
+      ordInfo.order.accessionNumber,
+      `Opened study (${instanceRows.length} persisted real DICOM instances)`,
+    );
 
     res.json({
       study,
@@ -934,12 +990,302 @@ app.get('/api/studies/:studyId', async (req: AuthRequest, res: Response) => {
       patient: ordInfo.patient,
       organization: ordInfo.organization,
       series: seriesRows,
+      instances: instanceRows,
       measurements: measurementRows,
       priorStudies: priorStudies.filter((p) => p.study.id !== study.id),
     });
   } catch (error) {
     console.error('GET /api/studies/:studyId failed:', error);
     res.status(500).json({ error: 'Failed to load DICOM study' });
+  }
+});
+
+// Upload, parse & encrypt real DICOM Part 10 instances onto an existing study
+app.post(
+  '/api/studies/:studyId/upload-dicom',
+  uploadDicomMiddleware.array('files', 200),
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const dbUser = req.dbUser!;
+      const studyId = Number(req.params['studyId']);
+      if (!Number.isInteger(studyId) || studyId <= 0) {
+        res.status(400).json({ error: 'Invalid studyId' });
+        return;
+      }
+
+      const studyRows = await db.select().from(studies).where(eq(studies.id, studyId)).limit(1);
+      const study = studyRows[0];
+      if (!study) {
+        res.status(404).json({ error: 'Study not found' });
+        return;
+      }
+
+      const ordRows = await db.select().from(orders).where(eq(orders.id, study.orderId)).limit(1);
+      const ord = ordRows[0];
+      if (!ord) {
+        res.status(404).json({ error: 'Associated order not found' });
+        return;
+      }
+
+      if (!isAdminUser(dbUser) && !canReport(dbUser) && ord.organizationId !== dbUser.organizationId) {
+        res.status(403).json({ error: 'Forbidden: Only authorized clinic, radiologist, or admin can upload DICOM instances' });
+        return;
+      }
+
+      const files = ((req as unknown as { files?: Express.Multer.File[] }).files || []).filter((f) => f && f.buffer);
+      if (files.length === 0) {
+        res.status(400).json({ error: 'No DICOM files uploaded' });
+        return;
+      }
+
+      const isAnonymized = String(req.body?.anonymized ?? 'false') === 'true';
+      const seenSop = new Set<string>();
+      const validParsed: { file: Express.Multer.File; meta: ReturnType<typeof validateDicomBufferOnServer> }[] = [];
+      const rejectedFiles: string[] = [];
+
+      for (const f of files) {
+        const meta = validateDicomBufferOnServer(f.buffer, f.originalname);
+        if (!meta.valid) {
+          rejectedFiles.push(meta.error || f.originalname);
+          continue;
+        }
+        if (seenSop.has(meta.sopInstanceUid)) continue;
+        seenSop.add(meta.sopInstanceUid);
+        validParsed.push({ file: f, meta });
+      }
+
+      if (validParsed.length === 0) {
+        await db
+          .update(orders)
+          .set({ status: 'Upload Failed', updatedAt: new Date() })
+          .where(eq(orders.id, ord.id));
+        await db
+          .update(studies)
+          .set({
+            dicomValidated: false,
+            validationNotes: `Server validation failed: ${rejectedFiles.slice(0, 3).join('; ')}`,
+          })
+          .where(eq(studies.id, study.id));
+        res.status(400).json({
+          error: 'No valid DICOM Part 10 instances could be parsed from uploaded files.',
+          rejectedFiles,
+        });
+        return;
+      }
+
+      // Remove existing non-real placeholder series if upgrading study or re-uploading
+      const existingReal = await db.select({ id: dicomInstances.id }).from(dicomInstances).where(eq(dicomInstances.studyId, study.id)).limit(1);
+      if (existingReal.length === 0) {
+        await db.delete(series).where(eq(series.studyId, study.id));
+      }
+
+      // Group instances by SeriesInstanceUID
+      const bySeries = new Map<string, typeof validParsed>();
+      for (const item of validParsed) {
+        const sUid = item.meta.seriesInstanceUid || `${study.studyInstanceUid}.S${item.meta.seriesNumber}`;
+        const list = bySeries.get(sUid) || [];
+        list.push(item);
+        bySeries.set(sUid, list);
+      }
+
+      let totalFrames = 0;
+      const insertedSeriesIds: number[] = [];
+
+      for (const [sUid, group] of bySeries.entries()) {
+        group.sort((a, b) => a.meta.instanceNumber - b.meta.instanceNumber);
+        const first = group[0].meta;
+        const framesInSeries = group.reduce((acc, it) => acc + it.meta.numberOfFrames, 0);
+        totalFrames += framesInSeries;
+
+        const existingSeries = await db
+          .select()
+          .from(series)
+          .where(eq(series.seriesInstanceUid, sUid))
+          .limit(1);
+
+        let targetSeriesId: number;
+        if (existingSeries[0] && existingSeries[0].studyId === study.id) {
+          targetSeriesId = existingSeries[0].id;
+          await db
+            .update(series)
+            .set({
+              instanceCount: existingSeries[0].instanceCount + framesInSeries,
+              isRealDicom: true,
+            })
+            .where(eq(series.id, targetSeriesId));
+        } else {
+          const [createdSeries] = await db
+            .insert(series)
+            .values({
+              studyId: study.id,
+              seriesInstanceUid: sUid,
+              seriesNumber: first.seriesNumber,
+              seriesDescription: first.seriesDescription,
+              modality: first.modality,
+              plane: 'Axial',
+              instanceCount: framesInSeries,
+              sliceThickness: first.sliceThickness,
+              pixelSpacingX: first.pixelSpacingX,
+              pixelSpacingY: first.pixelSpacingY,
+              windowWidth: first.windowWidth,
+              windowCenter: first.windowCenter,
+              trMs: first.trMs,
+              teMs: first.teMs,
+              kvp: first.kvp,
+              orientationCosines: first.imageOrientationPatient,
+              transferSyntaxUid: first.transferSyntaxUid,
+              photometricInterpretation: first.photometricInterpretation,
+              isRealDicom: true,
+              studyDateDicom: first.studyDateDicom,
+            })
+            .returning();
+          targetSeriesId = createdSeries.id;
+        }
+        insertedSeriesIds.push(targetSeriesId);
+
+        for (const item of group) {
+          const encrypted = await writeEncryptedDicomInstance(study.id, targetSeriesId, item.file.buffer);
+          await db.insert(dicomInstances).values({
+            studyId: study.id,
+            seriesId: targetSeriesId,
+            sopInstanceUid: item.meta.sopInstanceUid,
+            instanceNumber: item.meta.instanceNumber,
+            sliceLocation: item.meta.sliceLocation,
+            imagePositionPatient: item.meta.imagePositionPatient,
+            imageOrientationPatient: item.meta.imageOrientationPatient,
+            transferSyntaxUid: item.meta.transferSyntaxUid,
+            photometricInterpretation: item.meta.photometricInterpretation,
+            rows: item.meta.rows,
+            columns: item.meta.columns,
+            bitsAllocated: item.meta.bitsAllocated,
+            numberOfFrames: item.meta.numberOfFrames,
+            pixelSpacingX: item.meta.pixelSpacingX,
+            pixelSpacingY: item.meta.pixelSpacingY,
+            sliceThickness: item.meta.sliceThickness,
+            fileName: item.file.originalname.slice(0, 180),
+            fileSizeBytes: item.file.size,
+            sha256Hash: item.meta.sha256Hash,
+            storageKey: encrypted.storageKey,
+            encryptionIv: encrypted.ivHex,
+            encryptionAuthTag: encrypted.authTagHex,
+            isAnonymized,
+          });
+        }
+      }
+
+      const primaryTs = validParsed[0].meta.transferSyntaxUid;
+      await db
+        .update(studies)
+        .set({
+          volumeProfile: 'real_dicom',
+          dicomValidated: true,
+          isAnonymized,
+          transferSyntaxUid: primaryTs,
+          seriesCount: bySeries.size,
+          instanceCount: totalFrames,
+          validationNotes: `Server-verified ${validParsed.length} real DICOM file(s) across ${bySeries.size} series (${rejectedFiles.length} rejected, AES-256-GCM encrypted).`,
+        })
+        .where(eq(studies.id, study.id));
+
+      await db
+        .update(orders)
+        .set({
+          status: ord.status === 'Uploading' ? 'Queued' : ord.status,
+          imageCount: totalFrames,
+          updatedAt: new Date(),
+        })
+        .where(eq(orders.id, ord.id));
+
+      await db.insert(orderTimeline).values({
+        orderId: ord.id,
+        previousStatus: ord.status,
+        newStatus: ord.status === 'Uploading' ? 'Queued' : ord.status,
+        actorUserId: dbUser.id,
+        actorName: dbUser.fullName,
+        note: `Verified & encrypted ${validParsed.length} real DICOM Part 10 instances (${bySeries.size} series).`,
+      });
+
+      await logAudit(
+        dbUser,
+        'DICOM_STUDY_INGESTED',
+        'study',
+        ord.accessionNumber,
+        `Encrypted ${validParsed.length} instances across ${bySeries.size} series (${isAnonymized ? 'Anonymized' : 'PHI-Protected'})`,
+      );
+
+      res.status(201).json({
+        importedCount: validParsed.length,
+        totalFrames,
+        seriesCount: bySeries.size,
+        rejectedCount: rejectedFiles.length,
+        rejectedFiles,
+      });
+    } catch (error) {
+      console.error('POST /api/studies/:studyId/upload-dicom failed:', error);
+      res.status(500).json({ error: 'Failed to validate and store DICOM instances.' });
+    }
+  },
+);
+
+// Authenticated & encrypted DICOM Part 10 binary stream per instance
+app.get('/api/dicom-instances/:instanceId/file', async (req: AuthRequest, res: Response) => {
+  try {
+    const dbUser = req.dbUser!;
+    const instanceId = Number(req.params['instanceId']);
+    if (!Number.isInteger(instanceId) || instanceId <= 0) {
+      res.status(400).json({ error: 'Invalid instanceId' });
+      return;
+    }
+
+    const instRows = await db.select().from(dicomInstances).where(eq(dicomInstances.id, instanceId)).limit(1);
+    const inst = instRows[0];
+    if (!inst) {
+      res.status(404).json({ error: 'DICOM instance not found' });
+      return;
+    }
+
+    const studyRows = await db.select().from(studies).where(eq(studies.id, inst.studyId)).limit(1);
+    const study = studyRows[0];
+    if (!study) {
+      res.status(404).json({ error: 'Study not found' });
+      return;
+    }
+
+    const ordRows = await db
+      .select({ order: orders, patient: patients })
+      .from(orders)
+      .innerJoin(patients, eq(orders.patientId, patients.id))
+      .where(eq(orders.id, study.orderId))
+      .limit(1);
+
+    const ordInfo = ordRows[0];
+    if (!ordInfo) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+
+    if (isCustomerOnlyRole(dbUser)) {
+      const phoneMatch =
+        Boolean(dbUser.phone) &&
+        Boolean(ordInfo.patient.phone) &&
+        ordInfo.patient.phone.replace(/\D/g, '') === dbUser.phone.replace(/\D/g, '');
+      if (ordInfo.order.createdByUserId !== dbUser.id && !phoneMatch) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+    } else if (!isAdminUser(dbUser) && !canReport(dbUser) && ordInfo.order.organizationId !== dbUser.organizationId) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+
+    const plainBytes = await readEncryptedDicomInstance(inst.storageKey, inst.encryptionIv, inst.encryptionAuthTag);
+    res.setHeader('Content-Type', 'application/dicom');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(plainBytes);
+  } catch (error) {
+    console.error('GET /api/dicom-instances/:instanceId/file failed:', error);
+    res.status(500).json({ error: 'Unable to decrypt or stream DICOM instance' });
   }
 });
 

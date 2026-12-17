@@ -36,6 +36,7 @@ import {
   type Volume3D,
 } from '../../lib/dicomEngine';
 import type { LocalMeasurement } from '../DicomViewportCanvas';
+import { getToolIcon } from './toolIcons';
 import type { KeyImageRecord } from './types';
 
 export type RightAccordionSection =
@@ -59,6 +60,7 @@ interface ViewerRightPanelProps {
   sliceIndex: number;
   sliceValues: Int16Array;
   // Measurements & Annotations
+  activeToolId?: string;
   measurements: LocalMeasurement[];
   canUndo: boolean;
   canRedo: boolean;
@@ -128,6 +130,7 @@ export function ViewerRightPanel({
   onToggleSection,
   volume,
   sliceValues,
+  activeToolId = '',
   measurements,
   canUndo,
   canRedo,
@@ -349,24 +352,42 @@ export function ViewerRightPanel({
 
           {isOpen('measurements') && (
             <div className="p-2.5 space-y-2">
-              <div className="grid grid-cols-3 gap-1">
+              <div className="grid grid-cols-2 gap-1">
                 {[
                   { id: 'length', label: 'Length' },
                   { id: 'angle', label: 'Angle' },
-                  { id: 'cobb', label: 'Cobb' },
-                  { id: 'rect', label: 'Area' },
-                  { id: 'polyline', label: 'Perim' },
+                  { id: 'cobb', label: 'Cobb Angle' },
+                  { id: 'bidirectional', label: 'Bidirectional' },
+                  { id: 'polyline', label: 'Polyline' },
+                  { id: 'perpendicular', label: 'Perpendicular' },
+                  { id: 'parallel', label: 'Parallel' },
+                  { id: 'rect', label: 'Rect ROI' },
+                  { id: 'ellipse', label: 'Ellipse ROI' },
+                  { id: 'circle', label: 'Circle ROI' },
+                  { id: 'polygon', label: 'Polygon ROI' },
+                  { id: 'freehand', label: 'Freehand ROI' },
+                  { id: 'spline', label: 'Spline ROI' },
                   { id: 'probe', label: `Probe (${unit})` },
-                ].map((btn) => (
-                  <button
-                    key={btn.id}
-                    type="button"
-                    onClick={() => onSelectTool(btn.id)}
-                    className="px-2 py-1 rounded bg-[#061E30] border border-white/10 text-[11px] text-slate-200 hover:border-[#00D9F5] hover:text-[#00D9F5] truncate"
-                  >
-                    {btn.label}
-                  </button>
-                ))}
+                  { id: 'calibrate', label: 'Calibrate px' },
+                  { id: 'midline_shift', label: 'Midline Shift' },
+                ].map((btn) => {
+                  const isActive = activeToolId === btn.id;
+                  return (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      onClick={() => onSelectTool(btn.id)}
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-2 text-left transition-colors ${
+                        isActive
+                          ? 'bg-[#087CF0]/30 border-[#00D9F5] text-[#00D9F5]'
+                          : 'bg-[#061E30] border-white/10 text-slate-200 hover:border-[#00D9F5]/60 hover:text-[#00D9F5]'
+                      }`}
+                    >
+                      <span className="text-[#00D9F5] shrink-0">{getToolIcon(btn.id, 'w-3.5 h-3.5')}</span>
+                      <span className="truncate">{btn.label}</span>
+                    </button>
+                  );
+                })}
               </div>
 
               {measureItems.length === 0 ? (
@@ -386,9 +407,10 @@ export function ViewerRightPanel({
                         <button
                           type="button"
                           onClick={() => onJumpToMeasurement(m)}
-                          className="font-mono font-semibold text-[#FFAA00] hover:underline truncate text-left"
+                          className="font-mono font-semibold text-[#FFAA00] hover:underline truncate text-left flex items-center gap-1.5 min-w-0"
                         >
-                          {m.valueDisplay}
+                          <span className="text-[#00D9F5] shrink-0">{getToolIcon(m.toolType, 'w-3.5 h-3.5')}</span>
+                          <span className="truncate">{m.valueDisplay}</span>
                         </button>
                         <div className="flex items-center gap-1 shrink-0">
                           <input
@@ -499,13 +521,41 @@ export function ViewerRightPanel({
 
           {isOpen('annotations') && (
             <div className="p-2.5 space-y-2">
+              <div className="grid grid-cols-2 gap-1">
+                {[
+                  { id: 'text', label: 'Text Callout' },
+                  { id: 'arrow', label: 'Arrow' },
+                  { id: 'marker', label: 'Point Marker' },
+                  { id: 'draw', label: 'Sketch' },
+                  { id: 'landmark', label: 'Landmark' },
+                  { id: 'contour', label: 'Contour' },
+                ].map((btn) => {
+                  const isActive = activeToolId === btn.id;
+                  return (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      onClick={() => onSelectTool(btn.id)}
+                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-2 text-left transition-colors ${
+                        isActive
+                          ? 'bg-[#087CF0]/30 border-[#00D9F5] text-[#00D9F5]'
+                          : 'bg-[#061E30] border-white/10 text-slate-200 hover:border-[#00D9F5]/60 hover:text-[#00D9F5]'
+                      }`}
+                    >
+                      <span className="text-[#00D9F5] shrink-0">{getToolIcon(btn.id, 'w-3.5 h-3.5')}</span>
+                      <span className="truncate">{btn.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
               <div className="flex items-center justify-between gap-1.5">
                 <button
                   type="button"
                   onClick={onFlagKeyImage}
-                  className="flex-1 py-1.5 px-2 rounded-lg bg-[#FFAA00]/15 border border-[#FFAA00]/50 text-[#FFAA00] hover:bg-[#FFAA00]/25 text-[11px] font-semibold flex items-center justify-center gap-1"
+                  className="flex-1 py-1.5 px-2 rounded-lg bg-[#FFAA00]/15 border border-[#FFAA00]/50 text-[#FFAA00] hover:bg-[#FFAA00]/25 text-[11px] font-semibold flex items-center justify-center gap-1.5"
                 >
-                  <Bookmark className="w-3 h-3" />
+                  <Bookmark className="w-3.5 h-3.5" />
                   <span>Flag Key Image (K)</span>
                 </button>
               </div>
@@ -521,14 +571,15 @@ export function ViewerRightPanel({
                       <button
                         type="button"
                         onClick={() => onJumpToKeyImage(k)}
-                        className="text-left text-slate-200 hover:text-[#FFAA00] truncate"
+                        className="text-left text-slate-200 hover:text-[#FFAA00] truncate flex items-center gap-1.5 min-w-0"
                       >
-                        {k.plane} Im#{k.sliceIndex + 1} · {k.caption}
+                        <Bookmark className="w-3 h-3 text-[#FFAA00] shrink-0" />
+                        <span className="truncate">{k.plane} Im#{k.sliceIndex + 1} · {k.caption}</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => onRemoveKeyImage(k.id)}
-                        className="text-slate-500 hover:text-red-400"
+                        className="text-slate-500 hover:text-red-400 shrink-0"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
@@ -549,9 +600,10 @@ export function ViewerRightPanel({
                         <button
                           type="button"
                           onClick={() => onJumpToMeasurement(a)}
-                          className="text-white font-medium truncate text-left hover:text-[#00D9F5]"
+                          className="text-white font-medium truncate text-left hover:text-[#00D9F5] flex items-center gap-1.5 min-w-0"
                         >
-                          {a.label || a.valueDisplay}
+                          <span className="text-[#00D9F5] shrink-0">{getToolIcon(a.toolType, 'w-3.5 h-3.5')}</span>
+                          <span className="truncate">{a.label || a.valueDisplay}</span>
                         </button>
                         <div className="flex items-center gap-1 shrink-0">
                           {['#00D9F5', '#FFAA00', '#F43F5E', '#34D399'].map((col) => (
@@ -624,23 +676,35 @@ export function ViewerRightPanel({
                 <button
                   type="button"
                   onClick={() => onSelectTool('seg_brush')}
-                  className="py-1.5 px-2 rounded bg-[#061E30] border border-white/10 text-slate-200 hover:border-[#00D9F5] flex items-center justify-center gap-1"
+                  className={`py-1.5 px-2 rounded border flex items-center justify-center gap-1.5 ${
+                    activeToolId === 'seg_brush'
+                      ? 'bg-[#087CF0]/30 border-[#00D9F5] text-[#00D9F5]'
+                      : 'bg-[#061E30] border-white/10 text-slate-200 hover:border-[#00D9F5]'
+                  }`}
                 >
-                  <Paintbrush className="w-3 h-3 text-[#00D9F5]" /> Brush
+                  <Paintbrush className="w-3.5 h-3.5 text-[#00D9F5]" /> Brush
                 </button>
                 <button
                   type="button"
                   onClick={() => onSelectTool('seg_eraser')}
-                  className="py-1.5 px-2 rounded bg-[#061E30] border border-white/10 text-slate-200 hover:border-[#FFAA00]"
+                  className={`py-1.5 px-2 rounded border flex items-center justify-center gap-1.5 ${
+                    activeToolId === 'seg_eraser'
+                      ? 'bg-[#087CF0]/30 border-[#FFAA00] text-[#FFAA00]'
+                      : 'bg-[#061E30] border-white/10 text-slate-200 hover:border-[#FFAA00]'
+                  }`}
                 >
-                  Eraser
+                  <span className="text-[#FFAA00]">{getToolIcon('seg_eraser', 'w-3.5 h-3.5')}</span> Eraser
                 </button>
                 <button
                   type="button"
                   onClick={() => onSelectTool('seg_grow')}
-                  className="py-1.5 px-2 rounded bg-[#061E30] border border-white/10 text-slate-200 hover:border-[#00D9F5]"
+                  className={`py-1.5 px-2 rounded border flex items-center justify-center gap-1.5 ${
+                    activeToolId === 'seg_grow'
+                      ? 'bg-[#087CF0]/30 border-[#00D9F5] text-[#00D9F5]'
+                      : 'bg-[#061E30] border-white/10 text-slate-200 hover:border-[#00D9F5]'
+                  }`}
                 >
-                  Seed Grow
+                  <span className="text-[#00D9F5]">{getToolIcon('seg_grow', 'w-3.5 h-3.5')}</span> Seed Grow
                 </button>
               </div>
 
@@ -709,16 +773,18 @@ export function ViewerRightPanel({
                   <button
                     type="button"
                     onClick={() => onApplyThresholdSeg(true)}
-                    className="flex-1 py-1 rounded bg-[#087CF0]/30 border border-[#087CF0] text-white hover:bg-[#087CF0]"
+                    className="flex-1 py-1 rounded bg-[#087CF0]/30 border border-[#087CF0] text-white hover:bg-[#087CF0] flex items-center justify-center gap-1"
                   >
-                    Apply Slice
+                    <span className="text-[#00D9F5]">{getToolIcon('seg_threshold', 'w-3 h-3')}</span>
+                    <span>Apply Slice</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => onApplyThresholdSeg(false)}
-                    className="flex-1 py-1 rounded bg-[#031522] border border-[#00D9F5]/40 text-[#00D9F5] hover:bg-[#082B40]"
+                    className="flex-1 py-1 rounded bg-[#031522] border border-[#00D9F5]/40 text-[#00D9F5] hover:bg-[#082B40] flex items-center justify-center gap-1"
                   >
-                    Apply 3D Vol
+                    <span>{getToolIcon('vr_3d', 'w-3 h-3')}</span>
+                    <span>Apply 3D Vol</span>
                   </button>
                 </div>
               </div>
@@ -740,16 +806,18 @@ export function ViewerRightPanel({
                 <button
                   type="button"
                   onClick={onInterpolateSeg}
-                  className="py-1 px-2 rounded bg-[#061E30] border border-white/15 text-slate-200 hover:border-[#00D9F5]"
+                  className="py-1.5 px-2 rounded bg-[#061E30] border border-white/15 text-slate-200 hover:border-[#00D9F5] flex items-center justify-center gap-1.5"
                 >
-                  Interpolate Z
+                  <span className="text-[#00D9F5]">{getToolIcon('seg_interpolate', 'w-3.5 h-3.5')}</span>
+                  <span>Interpolate Z</span>
                 </button>
                 <button
                   type="button"
                   onClick={onClearSeg}
-                  className="py-1 px-2 rounded bg-[#061E30] border border-red-500/30 text-red-300 hover:bg-red-500/10"
+                  className="py-1.5 px-2 rounded bg-[#061E30] border border-red-500/30 text-red-300 hover:bg-red-500/10 flex items-center justify-center gap-1.5"
                 >
-                  Clear Mask
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Clear Mask</span>
                 </button>
               </div>
 
@@ -768,9 +836,10 @@ export function ViewerRightPanel({
               <button
                 type="button"
                 onClick={onExportSegJson}
-                className="w-full py-1.5 rounded bg-[#031522] border border-[#00D9F5]/40 text-[#00D9F5] hover:bg-[#082B40] font-semibold"
+                className="w-full py-1.5 rounded bg-[#031522] border border-[#00D9F5]/40 text-[#00D9F5] hover:bg-[#082B40] font-semibold flex items-center justify-center gap-1.5"
               >
-                Export SEG-JSON / Labelmap
+                {getToolIcon('seg_export', 'w-3.5 h-3.5')}
+                <span>Export SEG-JSON / Labelmap</span>
               </button>
             </div>
           )}
@@ -920,34 +989,37 @@ export function ViewerRightPanel({
                 </label>
               </div>
 
-              {/* Filter & Shutter Toggles */}
+              {/* Filter & Shutter Toggles with Icons */}
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
                   onClick={() => onChangeImageSettings({ edgeEnhance: !imageSettings.edgeEnhance })}
-                  className={`py-1 px-2 rounded border text-[10px] font-semibold ${
+                  className={`py-1.5 px-2 rounded border text-[10px] font-semibold flex items-center justify-center gap-1.5 ${
                     imageSettings.edgeEnhance ? 'bg-[#087CF0]/30 border-[#00D9F5] text-[#00D9F5]' : 'bg-[#061E30] border-white/10 text-slate-300'
                   }`}
                 >
-                  Edge Sharpen
+                  {getToolIcon('edge_enhance', 'w-3.5 h-3.5 text-[#00D9F5]')}
+                  <span>Edge Sharpen</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onChangeImageSettings({ noiseReduce: !imageSettings.noiseReduce })}
-                  className={`py-1 px-2 rounded border text-[10px] font-semibold ${
+                  className={`py-1.5 px-2 rounded border text-[10px] font-semibold flex items-center justify-center gap-1.5 ${
                     imageSettings.noiseReduce ? 'bg-[#087CF0]/30 border-[#00D9F5] text-[#00D9F5]' : 'bg-[#061E30] border-white/10 text-slate-300'
                   }`}
                 >
-                  Noise Smooth
+                  {getToolIcon('noise_reduce', 'w-3.5 h-3.5 text-[#00D9F5]')}
+                  <span>Noise Smooth</span>
                 </button>
                 <button
                   type="button"
                   onClick={onToggleReferenceRuler}
-                  className={`py-1 px-2 rounded border text-[10px] font-semibold ${
+                  className={`py-1.5 px-2 rounded border text-[10px] font-semibold flex items-center justify-center gap-1.5 ${
                     showReferenceRuler ? 'bg-[#FFAA00]/20 border-[#FFAA00] text-[#FFAA00]' : 'bg-[#061E30] border-white/10 text-slate-300'
                   }`}
                 >
-                  50mm Scale Ruler
+                  {getToolIcon('ruler_ref', 'w-3.5 h-3.5 text-[#FFAA00]')}
+                  <span>50mm Ruler</span>
                 </button>
                 <select
                   value={imageSettings.shutter}
@@ -963,13 +1035,17 @@ export function ViewerRightPanel({
               {/* Double-Oblique MPR Tilts */}
               <div className="p-2 rounded-lg bg-[#061E30] border border-white/10 space-y-1">
                 <div className="flex items-center justify-between text-[10px] font-semibold text-[#00D9F5]">
-                  <span>Double-Oblique MPR Angles</span>
+                  <span className="flex items-center gap-1">
+                    {getToolIcon('oblique_mpr', 'w-3 h-3')}
+                    <span>Double-Oblique MPR Angles</span>
+                  </span>
                   <button
                     type="button"
                     onClick={() => onChangeOblique(0, 0)}
-                    className="text-slate-400 hover:text-white"
+                    className="text-slate-400 hover:text-white flex items-center gap-1"
                   >
-                    Reset 0°
+                    {getToolIcon('reset_view', 'w-3 h-3')}
+                    <span>Reset 0°</span>
                   </button>
                 </div>
                 <label className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
@@ -1017,9 +1093,9 @@ export function ViewerRightPanel({
                 <button
                   type="button"
                   onClick={onOpenRegistryModal}
-                  className="flex-1 py-1.5 rounded bg-[#061E30] border border-[#FFAA00]/40 text-[#FFAA00] font-semibold"
+                  className="flex-1 py-1.5 rounded bg-[#061E30] border border-[#FFAA00]/40 text-[#FFAA00] font-semibold flex items-center justify-center gap-1"
                 >
-                  Tool Audit
+                  {getToolIcon('sr_3d', 'w-3 h-3')} Tool Audit
                 </button>
               </div>
             </div>
@@ -1045,13 +1121,14 @@ export function ViewerRightPanel({
               <button
                 type="button"
                 onClick={onToggleSyncComparison}
-                className={`w-full py-1.5 px-2 rounded-lg border font-semibold ${
+                className={`w-full py-1.5 px-2 rounded-lg border font-semibold flex items-center justify-center gap-1.5 ${
                   syncComparison
                     ? 'bg-[#087CF0]/30 border-[#00D9F5] text-[#00D9F5]'
                     : 'bg-[#061E30] border-white/10 text-slate-300'
                 }`}
               >
-                {syncComparison ? 'Sync Slice/Window/Zoom: ON' : 'Sync Slice/Window/Zoom: OFF'}
+                {getToolIcon('compare_sync', 'w-3.5 h-3.5')}
+                <span>{syncComparison ? 'Sync Slice/Window/Zoom: ON' : 'Sync Slice/Window/Zoom: OFF'}</span>
               </button>
 
               {hasPriorVolume ? (
@@ -1131,9 +1208,12 @@ export function ViewerRightPanel({
                 <div className="space-y-1">
                   <div className="text-[10px] uppercase tracking-wider text-slate-400">Saved Prior Measurements</div>
                   {priorMeasurements.slice(0, 5).map((pm) => (
-                    <div key={pm.id} className="px-2 py-1 rounded bg-[#061E30] font-mono text-[10px] text-slate-300 flex justify-between">
-                      <span>{pm.toolType} ({pm.plane})</span>
-                      <span className="text-[#FFAA00]">{pm.valueDisplay}</span>
+                    <div key={pm.id} className="px-2 py-1 rounded bg-[#061E30] font-mono text-[10px] text-slate-300 flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 truncate">
+                        <span className="text-[#00D9F5] shrink-0">{getToolIcon(pm.toolType, 'w-3 h-3')}</span>
+                        <span className="truncate">{pm.toolType} ({pm.plane})</span>
+                      </span>
+                      <span className="text-[#FFAA00] shrink-0">{pm.valueDisplay}</span>
                     </div>
                   ))}
                 </div>

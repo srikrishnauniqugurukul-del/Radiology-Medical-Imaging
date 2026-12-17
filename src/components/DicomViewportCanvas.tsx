@@ -305,7 +305,7 @@ export function DicomViewportCanvas({
       windowWidth,
       windowCenter,
       invert,
-      imageSettings,
+      { ...imageSettings, photometricInterpretation: volume.photometricInterpretation },
     );
     offCtx.putImageData(imgData, 0, 0);
 
@@ -338,7 +338,7 @@ export function DicomViewportCanvas({
           fusionVolume.defaultWW,
           fusionVolume.defaultWL,
           false,
-          { colorMap: 'hot_iron' },
+          { colorMap: 'hot_iron', photometricInterpretation: fusionVolume.photometricInterpretation },
         );
         fCtx.putImageData(fImg, 0, 0);
         ctx.globalAlpha = fusionOpacity;
@@ -1239,7 +1239,10 @@ export function DicomViewportCanvas({
             </div>
             {!compact && (
               <div className="text-slate-400">
-                Loc: {slicePosMm} mm · Thk: {geom.sliceThickness.toFixed(1)} mm · FOV: {fovMm} mm · {sliceData.cols}×{sliceData.rows}
+                Loc: {slicePosMm} mm · Thk: {geom.sliceThickness.toFixed(1)} mm · FOV: {fovMm} mm · {sliceData.cols}×{sliceData.rows} ·{' '}
+                <span className={volume.isRealDicom ? 'text-emerald-400' : 'text-amber-300'}>
+                  {volume.isRealDicom ? 'Real DICOM' : 'Demo Volume'}
+                </span>
               </div>
             )}
           </div>

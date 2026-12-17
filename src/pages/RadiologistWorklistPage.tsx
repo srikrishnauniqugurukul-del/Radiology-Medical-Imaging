@@ -1,15 +1,18 @@
 // src/pages/RadiologistWorklistPage.tsx
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
   Clock,
   Eye,
   FileEdit,
+  LayoutGrid,
+  Maximize2,
   Search,
   Star,
   UserCheck,
 } from 'lucide-react';
+import { DoctorImageReviewDrawer } from '../components/DoctorImageReviewDrawer';
 import { PortalLayout } from '../components/PortalLayout';
 import { authFetch } from '../lib/firebase';
 import type { OrderRecord, TemplateRecord } from '../types/bongo';
@@ -25,6 +28,9 @@ export function RadiologistWorklistPage({ section }: RadiologistWorklistPageProp
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'active' | 'unassigned' | 'stat' | 'completed'>('active');
+  const [showAllRows, setShowAllRows] = useState(true);
+  const [selectedReviewOrder, setSelectedReviewOrder] = useState<OrderRecord | null>(null);
+  const reviewRef = useRef<HTMLDivElement | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -83,6 +89,15 @@ export function RadiologistWorklistPage({ section }: RadiologistWorklistPageProp
       .sort((a, b) => priorityWeight(a.priority) - priorityWeight(b.priority));
   }, [orders, section, filter, search]);
 
+  const displayedOrders = showAllRows ? visibleOrders : visibleOrders.slice(0, 8);
+
+  const openInlineDoctorReview = (ord: OrderRecord) => {
+    setSelectedReviewOrder(ord);
+    window.setTimeout(() => {
+      reviewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
+  };
+
   if (section === 'templates') {
     return (
       <PortalLayout
@@ -120,38 +135,88 @@ export function RadiologistWorklistPage({ section }: RadiologistWorklistPageProp
     <PortalLayout
       mode="radiologist"
       title={section === 'history' ? 'Completed Reporting History' : 'Bongo Smart Worklist'}
-      subtitle="STAT-first clinical reading queue with instant DICOM viewer and structured report editor"
+      subtitle="Click any KPI section to focus, or select Arrange & Review to arrange hanging slots and sign reports inline"
     >
-      <div className="max-w-[1400px] mx-auto space-y-5">
-        {/* KPI Strip */}
+      <div className="max-w-[1440px] mx-auto space-y-5">
+        {/* Clickable KPI Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="rounded-xl bg-[#0B344D]/75 border border-white/10 p-4 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => {
+              setFilter('active');
+              setShowAllRows(true);
+            }}
+            className={`text-left rounded-xl bg-[#0B344D]/75 border p-4 flex items-center justify-between transition-all cursor-pointer ${
+              filter === 'active' && section !== 'history'
+                ? 'border-[#00D9F5] ring-2 ring-[#00D9F5]/25'
+                : 'border-white/10 hover:border-[#00D9F5]/50'
+            }`}
+          >
             <div>
-              <div className="text-xs text-slate-400">Active Reading Queue</div>
+              <div className="text-xs text-slate-300">Active Reading Queue</div>
               <div className="text-2xl font-display font-extrabold text-white tabular-nums mt-0.5">{activeCount}</div>
+              <div className="text-[10px] text-[#00D9F5] mt-0.5">Click to expand active cases</div>
             </div>
             <Clock className="w-7 h-7 text-[#00D9F5]" />
-          </div>
-          <div className="rounded-xl bg-[#0B344D]/75 border border-white/10 p-4 flex items-center justify-between">
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setFilter('stat');
+              setShowAllRows(true);
+            }}
+            className={`text-left rounded-xl bg-[#0B344D]/75 border p-4 flex items-center justify-between transition-all cursor-pointer ${
+              filter === 'stat' && section !== 'history'
+                ? 'border-[#FFAA00] ring-2 ring-[#FFAA00]/25'
+                : 'border-white/10 hover:border-[#FFAA00]/50'
+            }`}
+          >
             <div>
-              <div className="text-xs text-slate-400">STAT / Urgent Cases</div>
+              <div className="text-xs text-slate-300">STAT / Urgent Cases</div>
               <div className="text-2xl font-display font-extrabold text-[#FFAA00] tabular-nums mt-0.5">{statCount}</div>
+              <div className="text-[10px] text-[#FFAA00] mt-0.5">Click to prioritize urgent cases</div>
             </div>
             <FileEdit className="w-7 h-7 text-[#FFAA00]" />
-          </div>
-          <div className="rounded-xl bg-[#0B344D]/75 border border-white/10 p-4 flex items-center justify-between">
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setFilter('completed');
+              setShowAllRows(true);
+            }}
+            className={`text-left rounded-xl bg-[#0B344D]/75 border p-4 flex items-center justify-between transition-all cursor-pointer ${
+              filter === 'completed' || section === 'history'
+                ? 'border-[#10B981] ring-2 ring-[#10B981]/25'
+                : 'border-white/10 hover:border-[#10B981]/50'
+            }`}
+          >
             <div>
-              <div className="text-xs text-slate-400">Finalized Reports</div>
+              <div className="text-xs text-slate-300">Finalized Reports</div>
               <div className="text-2xl font-display font-extrabold text-[#10B981] tabular-nums mt-0.5">{completedCount}</div>
+              <div className="text-[10px] text-[#10B981] mt-0.5">Click to review signed reports</div>
             </div>
             <CheckCircle2 className="w-7 h-7 text-[#10B981]" />
-          </div>
+          </button>
         </div>
+
+        {/* Inline Doctor Image Arrangement & Report Review Workspace */}
+        {selectedReviewOrder && (
+          <div ref={reviewRef}>
+            <DoctorImageReviewDrawer
+              order={selectedReviewOrder}
+              mode="radiologist"
+              onClose={() => setSelectedReviewOrder(null)}
+              onOrderUpdated={load}
+            />
+          </div>
+        )}
 
         {/* Filter & Search Bar */}
         {section !== 'history' && (
           <div className="flex flex-wrap items-center justify-between gap-3 bg-[#0B344D]/60 border border-white/10 rounded-xl p-3.5">
-            <div className="flex items-center gap-1 p-1 bg-[#031522] rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#031522] rounded-lg">
               {[
                 { id: 'active' as const, label: 'Active Queue' },
                 { id: 'stat' as const, label: 'STAT / Urgent' },
@@ -170,15 +235,25 @@ export function RadiologistWorklistPage({ section }: RadiologistWorklistPageProp
                 </button>
               ))}
             </div>
-            <div className="relative min-w-[240px]">
-              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search Accession, Patient, Modality..."
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#031522] border border-white/15 text-xs text-white"
-              />
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setShowAllRows((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-[#031522] border border-white/15 text-xs font-semibold text-[#00D9F5] hover:border-[#00D9F5] flex items-center gap-1.5"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>{showAllRows ? `Showing All (${visibleOrders.length})` : `Expand All (${visibleOrders.length})`}</span>
+              </button>
+              <div className="relative min-w-[240px]">
+                <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search Accession, Patient, Modality..."
+                  className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#031522] border border-white/15 text-xs text-white"
+                />
+              </div>
             </div>
           </div>
         )}
@@ -199,69 +274,91 @@ export function RadiologistWorklistPage({ section }: RadiologistWorklistPageProp
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {visibleOrders.map((ord) => (
-                  <tr key={ord.id} className="hover:bg-[#082B40]/70 transition-colors">
-                    <td className="py-3 px-4 font-bold">
-                      <span
-                        className={
-                          ord.priority === 'STAT'
-                            ? 'text-[#EF4444]'
-                            : ord.priority === 'Urgent'
-                              ? 'text-[#FFAA00]'
-                              : 'text-slate-400'
-                        }
-                      >
-                        {ord.priority}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 font-mono font-bold text-[#00D9F5]">{ord.accessionNumber}</td>
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-white">{ord.patientName}</div>
-                      <div className="text-[11px] text-slate-400">
-                        {ord.patientAge}Y / {ord.patientSex} · {ord.imageCount} imgs
-                      </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="font-medium text-white">{ord.studyDescription}</div>
-                      <div className="text-[11px] text-slate-400">{ord.organizationName}</div>
-                    </td>
-                    <td className="py-3 px-4 font-semibold text-slate-200">{ord.status}</td>
-                    <td className="py-3 px-4 text-slate-300">{ord.assignedRadiologistName}</td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center gap-2">
-                        {ord.studyId && (
+                {displayedOrders.map((ord) => {
+                  const isSelected = selectedReviewOrder?.id === ord.id;
+                  return (
+                    <tr
+                      key={ord.id}
+                      onClick={() => openInlineDoctorReview(ord)}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected ? 'bg-[#082B40]' : 'hover:bg-[#082B40]/70'
+                      }`}
+                    >
+                      <td className="py-3 px-4 font-bold">
+                        <span
+                          className={
+                            ord.priority === 'STAT'
+                              ? 'text-[#EF4444]'
+                              : ord.priority === 'Urgent'
+                                ? 'text-[#FFAA00]'
+                                : 'text-slate-400'
+                          }
+                        >
+                          {ord.priority}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 font-mono font-bold text-[#00D9F5]">{ord.accessionNumber}</td>
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-white">{ord.patientName}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {ord.patientAge}Y / {ord.patientSex} · {ord.imageCount} imgs
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-white">{ord.studyDescription}</div>
+                        <div className="text-[11px] text-slate-400">{ord.organizationName}</div>
+                      </td>
+                      <td className="py-3 px-4 font-semibold text-slate-200">{ord.status}</td>
+                      <td className="py-3 px-4 text-slate-300">{ord.assignedRadiologistName}</td>
+                      <td className="py-3 px-4 text-right" onClick={(e) => e.stopPropagation()}>
+                        <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => navigate(`/viewer/${ord.studyId}`)}
-                            title="Open Image-Only DICOM Viewer"
-                            className="p-1.5 rounded-lg bg-[#031522] border border-white/15 text-[#00D9F5] hover:border-[#00D9F5]"
+                            onClick={() => openInlineDoctorReview(ord)}
+                            title="Arrange DICOM Series & Review Report Inline"
+                            className={`px-2.5 py-1.5 rounded-lg border font-semibold flex items-center gap-1 transition-colors ${
+                              isSelected
+                                ? 'bg-[#00D9F5] border-[#00D9F5] text-[#031522]'
+                                : 'bg-[#031522] border-white/15 text-[#00D9F5] hover:border-[#00D9F5]'
+                            }`}
                           >
-                            <Eye className="w-4 h-4" />
+                            <LayoutGrid className="w-3.5 h-3.5" />
+                            <span>Arrange &amp; Review</span>
                           </button>
-                        )}
-                        {ord.assignedRadiologistName === 'Unassigned' ? (
-                          <button
-                            type="button"
-                            onClick={() => claimCase(ord.id)}
-                            className="px-3 py-1.5 rounded-lg bg-[#FFAA00] text-[#031522] font-bold flex items-center gap-1"
-                          >
-                            <UserCheck className="w-3.5 h-3.5" />
-                            <span>Claim &amp; Report</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/radiologist/report/${ord.id}`)}
-                            className="px-3 py-1.5 rounded-lg bg-[#087CF0] hover:bg-[#0668CC] text-white font-semibold"
-                          >
-                            {['Finalized', 'Amended'].includes(ord.reportStatus) ? 'Review / Amend' : 'Open Editor'}
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-                {!loading && visibleOrders.length === 0 && (
+                          {ord.studyId && (
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/viewer/${ord.studyId}`)}
+                              title="Open Image-Only DICOM Viewer"
+                              className="p-1.5 rounded-lg bg-[#031522] border border-white/15 text-[#00D9F5] hover:border-[#00D9F5]"
+                            >
+                              <Eye className="w-4 h-4" />
+                            </button>
+                          )}
+                          {ord.assignedRadiologistName === 'Unassigned' ? (
+                            <button
+                              type="button"
+                              onClick={() => claimCase(ord.id)}
+                              className="px-3 py-1.5 rounded-lg bg-[#FFAA00] text-[#031522] font-bold flex items-center gap-1"
+                            >
+                              <UserCheck className="w-3.5 h-3.5" />
+                              <span>Claim &amp; Report</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/radiologist/report/${ord.id}`)}
+                              className="px-3 py-1.5 rounded-lg bg-[#087CF0] hover:bg-[#0668CC] text-white font-semibold"
+                            >
+                              {['Finalized', 'Amended'].includes(ord.reportStatus) ? 'Review / Amend' : 'Open Editor'}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {!loading && displayedOrders.length === 0 && (
                   <tr>
                     <td colSpan={7} className="py-10 text-center text-slate-400">
                       No studies in this queue view.
