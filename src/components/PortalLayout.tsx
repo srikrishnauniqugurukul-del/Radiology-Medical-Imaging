@@ -108,7 +108,7 @@ interface PortalLayoutProps {
 }
 
 export function PortalLayout({ mode, title, subtitle, actions, children }: PortalLayoutProps) {
-  const { profile, organization, organizations, switchOrganization, signOutUser, lang, setLang } = useAuth();
+  const { profile, organization, organizations, switchOrganization, lang, setLang } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -291,9 +291,9 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
             </div>
             <button
               type="button"
-              onClick={signOutUser}
-              title="Sign Out"
-              className="p-1.5 text-slate-300 hover:text-red-400 hover:bg-white/5 rounded-md transition-colors shrink-0"
+              onClick={() => navigate('/')}
+              title="Switch Workspace Portal"
+              className="p-1.5 text-slate-300 hover:text-[#00D9F5] hover:bg-white/5 rounded-md transition-colors shrink-0 cursor-pointer"
             >
               <LogOut className="w-4 h-4" />
             </button>

@@ -70,16 +70,19 @@ export function formatFirebaseAuthError(err: unknown): string {
 }
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  await auth.authStateReady();
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('User must be signed in.');
+  try {
+    await auth.authStateReady();
+  } catch {
+    // Proceed without Firebase token in direct workspace mode
   }
+  const user = auth.currentUser;
 
   const doFetch = async (forceRefresh: boolean) => {
-    const token = await user.getIdToken(forceRefresh);
     const headers = new Headers(init.headers);
-    headers.set('Authorization', `Bearer ${token}`);
+    if (user) {
+      const token = await user.getIdToken(forceRefresh);
+      headers.set('Authorization', `Bearer ${token}`);
+    }
     if (typeof init.body === 'string' && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
@@ -87,7 +90,7 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   };
 
   const response = await doFetch(false);
-  if (response.status === 401) {
+  if (response.status === 401 && user) {
     // Retry once with a force-refreshed ID token to recover from stale/expired cached tokens
     return doFetch(true);
   }

@@ -27,19 +27,19 @@ function RequireAuthRoute({
   requireAdmin?: boolean;
   requireRadiologist?: boolean;
 }) {
-  const { firebaseUser, profile, loading } = useAuth();
+  const { profile, loading } = useAuth();
 
   if (loading) {
     return (
       <div className="min-h-screen bg-[#031522] flex flex-col items-center justify-center gap-3 text-white">
         <BongoLogo variant="dark" size="md" />
-        <div className="text-xs text-slate-400 font-mono">Authenticating Bongo IQ session...</div>
+        <div className="text-xs text-slate-400 font-mono">Loading Bongo IQ workspace...</div>
       </div>
     );
   }
 
-  if (!firebaseUser || !profile) {
-    return <Navigate to="/login" replace />;
+  if (!profile) {
+    return <Navigate to="/" replace />;
   }
 
   if (requireAdmin && !profile.canAccessAdmin) {
@@ -53,29 +53,12 @@ function RequireAuthRoute({
   return <>{children}</>;
 }
 
-function DefaultRedirect() {
-  const { profile, loading } = useAuth();
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-[#031522] flex items-center justify-center">
-        <BongoLogo variant="dark" size="md" />
-      </div>
-    );
-  }
-  if (!profile) return <Navigate to="/login" replace />;
-  const pref = sessionStorage.getItem('bongo_preferred_portal');
-  if (pref === 'admin' && profile.canAccessAdmin) return <Navigate to="/admin/dashboard" replace />;
-  if (pref === 'radiologist' && profile.canAccessRadiologist) return <Navigate to="/radiologist/worklist" replace />;
-  if (pref === 'customer' || profile.role === 'Customer / Patient') return <Navigate to="/customer/dashboard" replace />;
-  return <Navigate to="/client/dashboard" replace />;
-}
-
 export default function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
         <Routes>
-          <Route path="/" element={<DefaultRedirect />} />
+          <Route path="/" element={<LoginPage />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/forgot-password" element={<LoginPage />} />
 
@@ -451,7 +434,7 @@ export default function App() {
             }
           />
 
-          <Route path="*" element={<DefaultRedirect />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>
     </AuthProvider>

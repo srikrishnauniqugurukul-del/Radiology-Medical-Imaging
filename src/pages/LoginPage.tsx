@@ -1,13 +1,13 @@
 // src/pages/LoginPage.tsx
-import React, { useState } from 'react';
-import { Navigate } from 'react-router-dom';
+import React from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
+  ArrowRight,
   BellRing,
   Building2,
   CheckCircle2,
   FileText,
   Phone,
-  RefreshCw,
   ScanLine,
   ShieldCheck,
   Stethoscope,
@@ -16,99 +16,68 @@ import {
 } from 'lucide-react';
 import { BONGO_BRAIN_HERO_SRC, BongoLogo } from '../components/BongoLogo';
 import { useAuth } from '../context/AuthContext';
-import { formatFirebaseAuthError } from '../lib/firebase';
 
 type TargetPortal = 'client' | 'radiologist' | 'admin' | 'customer';
 
-function GoogleGlyph() {
-  return (
-    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-      <path
-        fill="#FFFFFF"
-        d="M21.8 12.23c0-.71-.06-1.4-.18-2.06H12v3.9h5.5a4.71 4.71 0 0 1-2.04 3.09v2.56h3.3c1.93-1.78 3.04-4.4 3.04-7.49Z"
-      />
-      <path
-        fill="#FFFFFF"
-        fillOpacity="0.92"
-        d="M12 22c2.75 0 5.06-.91 6.75-2.48l-3.3-2.56c-.91.61-2.08.97-3.45.97-2.65 0-4.9-1.79-5.7-4.2H2.89v2.64A10 10 0 0 0 12 22Z"
-      />
-      <path
-        fill="#FFFFFF"
-        fillOpacity="0.82"
-        d="M6.3 13.73A6.01 6.01 0 0 1 5.99 12c0-.6.11-1.18.31-1.73V7.63H2.89A10 10 0 0 0 2 12c0 1.61.39 3.14 1.07 4.37l3.23-2.64Z"
-      />
-      <path
-        fill="#FFFFFF"
-        fillOpacity="0.96"
-        d="M12 6.07c1.5 0 2.84.52 3.9 1.53l2.92-2.92C17.05 3.02 14.74 2 12 2a10 10 0 0 0-9.11 5.63l3.41 2.64c.8-2.41 3.05-4.2 5.7-4.2Z"
-      />
-    </svg>
-  );
-}
+const PORTAL_CARDS: {
+  id: TargetPortal;
+  label: string;
+  subtitle: string;
+  path: string;
+  icon: React.ComponentType<{ className?: string }>;
+  accent: string;
+  bgHover: string;
+}[] = [
+  {
+    id: 'client',
+    label: 'Diagnostic Center',
+    subtitle: 'Orders, uploads, reports & DICOM studies',
+    path: '/client/dashboard',
+    icon: Building2,
+    accent: 'text-[#087CF0]',
+    bgHover: 'hover:border-[#087CF0] hover:bg-[#087CF0]/5',
+  },
+  {
+    id: 'radiologist',
+    label: 'Doctor / Radiologist',
+    subtitle: 'Smart reading worklist, Viewer Pro & reporting',
+    path: '/radiologist/worklist',
+    icon: Stethoscope,
+    accent: 'text-[#0099B8]',
+    bgHover: 'hover:border-[#0099B8] hover:bg-[#00D9F5]/8',
+  },
+  {
+    id: 'admin',
+    label: 'Admin Server',
+    subtitle: 'All network studies, centers, devices & monitor',
+    path: '/admin/dashboard',
+    icon: Settings,
+    accent: 'text-[#D97706]',
+    bgHover: 'hover:border-[#FFAA00] hover:bg-[#FFAA00]/8',
+  },
+  {
+    id: 'customer',
+    label: 'Customer Portal',
+    subtitle: 'My scans, signed reports & booking',
+    path: '/customer/dashboard',
+    icon: UserCircle2,
+    accent: 'text-[#10B981]',
+    bgHover: 'hover:border-[#10B981] hover:bg-emerald-50/70',
+  },
+];
 
 export function LoginPage() {
-  const {
-    firebaseUser,
-    loading,
-    loginWithGoogle,
-    refreshProfile,
-    clearAndResetSession,
-    error,
-    profile,
-  } = useAuth();
+  const navigate = useNavigate();
+  const { error, refreshProfile } = useAuth();
 
-  const [selectedPortal, setSelectedPortal] = useState<TargetPortal>(() => {
-    const saved = sessionStorage.getItem('bongo_preferred_portal');
-    if (saved === 'admin' || saved === 'radiologist' || saved === 'customer' || saved === 'client') {
-      return saved;
-    }
-    return 'client';
-  });
-  const [rememberMe, setRememberMe] = useState(true);
-  const [signingIn, setSigningIn] = useState(false);
-  const [retryingSync, setRetryingSync] = useState(false);
-  const [localMsg, setLocalMsg] = useState<string | null>(null);
-
-  const handleGoogleSignIn = async () => {
-    setSigningIn(true);
-    setLocalMsg(null);
+  const handleOpenPortal = (portal: TargetPortal, path: string) => {
     try {
-      sessionStorage.setItem('bongo_preferred_portal', selectedPortal);
-      await loginWithGoogle(rememberMe);
-    } catch (err) {
-      setLocalMsg(formatFirebaseAuthError(err));
-    } finally {
-      setSigningIn(false);
+      sessionStorage.setItem('bongo_preferred_portal', portal);
+    } catch {
+      // ignore storage errors
     }
+    navigate(path);
   };
-
-  const handleRetryProfile = async () => {
-    setRetryingSync(true);
-    setLocalMsg(null);
-    try {
-      sessionStorage.setItem('bongo_preferred_portal', selectedPortal);
-      await refreshProfile();
-    } finally {
-      setRetryingSync(false);
-    }
-  };
-
-  const handleClearSession = async () => {
-    setLocalMsg(null);
-    await clearAndResetSession();
-  };
-
-  if (profile) {
-    const dest =
-      selectedPortal === 'admin' && profile.canAccessAdmin
-        ? '/admin/dashboard'
-        : selectedPortal === 'radiologist' && profile.canAccessRadiologist
-          ? '/radiologist/worklist'
-          : selectedPortal === 'customer'
-            ? '/customer/dashboard'
-            : '/client/dashboard';
-    return <Navigate to={dest} replace />;
-  }
 
   return (
     <div className="min-h-screen bg-[#031522] flex flex-col justify-between relative overflow-hidden">
@@ -136,7 +105,7 @@ export function LoginPage() {
         </div>
       </header>
 
-      {/* Center Split Login Card matching Approved Poster Screen 01 */}
+      {/* Center Split Direct Workspace Portal Selector */}
       <main className="relative z-10 flex-1 flex items-center justify-center p-4 sm:p-8">
         <div className="w-full max-w-5xl rounded-2xl overflow-hidden bg-white text-slate-900 shadow-2xl border border-white/15 grid grid-cols-1 lg:grid-cols-12">
           {/* Left Panel — Bongo IQ Capabilities & Neuroimaging Visual */}
@@ -181,134 +150,62 @@ export function LoginPage() {
             </div>
           </div>
 
-          {/* Right Panel — Sign In & Role Selector */}
+          {/* Right Panel — Direct One-Click Section Launcher */}
           <div className="lg:col-span-6 p-8 lg:p-10 bg-white flex flex-col justify-center">
-            <div className="max-w-sm mx-auto w-full space-y-6">
+            <div className="max-w-md mx-auto w-full space-y-6">
               <div>
-                <h2 className="font-display font-bold text-2xl text-[#061E30]">Sign In to Bongo IQ</h2>
-                <p className="text-sm text-slate-500 mt-1">Sign in securely with your Google / Gmail account</p>
+                <h2 className="font-display font-bold text-2xl text-[#061E30]">Select Workspace Portal</h2>
+                <p className="text-sm text-slate-500 mt-1">
+                  Click any section below to open it directly — no email login required.
+                </p>
               </div>
 
-              {/* Portal Target Selector matching Poster Screen 01 + Customer Portal */}
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-2">Select Workspace Portal</label>
-                <div className="grid grid-cols-2 gap-2.5">
-                  {[
-                    { id: 'client' as TargetPortal, label: 'Diagnostic Center', icon: Building2 },
-                    { id: 'radiologist' as TargetPortal, label: 'Doctor / Radiologist', icon: Stethoscope },
-                    { id: 'admin' as TargetPortal, label: 'Admin Server', icon: Settings },
-                    { id: 'customer' as TargetPortal, label: 'Customer Portal', icon: UserCircle2 },
-                  ].map((item) => {
-                    const Icon = item.icon;
-                    const active = selectedPortal === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedPortal(item.id);
-                          sessionStorage.setItem('bongo_preferred_portal', item.id);
-                        }}
-                        className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-left transition-all ${
-                          active
-                            ? 'bg-[#087CF0]/8 border-[#087CF0] text-[#061E30] shadow-xs'
-                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-slate-300'
-                        }`}
-                      >
-                        <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#087CF0]' : 'text-slate-500'}`} />
-                        <span className="text-xs font-semibold leading-tight whitespace-nowrap">{item.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Recovery panel if Firebase already authenticated a Gmail account but profile sync failed */}
-              {!loading && firebaseUser && !profile && (
-                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-2.5">
-                  <div className="font-semibold">
-                    Signed in as {firebaseUser.email || 'Google Account'} — profile sync is pending.
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={retryingSync}
-                      onClick={handleRetryProfile}
-                      className="px-3 py-1.5 rounded-lg bg-[#087CF0] text-white font-semibold hover:bg-[#0668CC] disabled:opacity-60 flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${retryingSync ? 'animate-spin' : ''}`} />
-                      <span>{retryingSync ? 'Syncing...' : 'Continue to Portal'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleClearSession}
-                      className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100 cursor-pointer"
-                    >
-                      Switch Gmail
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {(error || localMsg) && (
-                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 space-y-2">
-                  <div>{localMsg || error}</div>
+              {error && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center justify-between gap-2">
+                  <span>{error}</span>
                   <button
                     type="button"
-                    onClick={handleClearSession}
-                    className="font-semibold underline hover:text-red-900 cursor-pointer"
+                    onClick={() => refreshProfile()}
+                    className="font-semibold underline shrink-0 cursor-pointer"
                   >
-                    Clear session &amp; try another Gmail account
+                    Retry
                   </button>
                 </div>
               )}
 
-              {/* Primary Authenticated Sign-In Action (Firebase Auth Google / Gmail OAuth) */}
-              <div className="space-y-4 pt-1">
-                <button
-                  type="button"
-                  onClick={handleGoogleSignIn}
-                  disabled={signingIn}
-                  className="w-full py-3 px-4 rounded-xl bg-[#087CF0] hover:bg-[#0668CC] active:scale-[0.99] text-white font-semibold text-sm transition-all flex items-center justify-center gap-2.5 shadow-sm disabled:opacity-60 cursor-pointer"
-                >
-                  <GoogleGlyph />
-                  <span>{signingIn ? 'Verifying Google / Gmail...' : 'Sign in with Google / Gmail'}</span>
-                </button>
-
-                <div className="flex items-center justify-between text-xs text-slate-600">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={(e) => setRememberMe(e.target.checked)}
-                      className="rounded border-slate-300 text-[#087CF0] focus:ring-[#087CF0]"
-                    />
-                    <span>Keep session active</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setLocalMsg(
-                        'Sign in with any authorized Gmail or Google Workspace account. If your popup is blocked, allow popups for this site or contact Bongo IQ Helpdesk (+91 9002413094).',
-                      )
-                    }
-                    className="text-[#087CF0] font-medium hover:underline cursor-pointer"
-                  >
-                    Login Help?
-                  </button>
-                </div>
+              <div className="grid grid-cols-1 gap-3">
+                {PORTAL_CARDS.map((card) => {
+                  const Icon = card.icon;
+                  return (
+                    <button
+                      key={card.id}
+                      type="button"
+                      onClick={() => handleOpenPortal(card.id, card.path)}
+                      className={`group w-full flex items-center justify-between gap-4 p-4 rounded-xl border border-slate-200 bg-slate-50/70 transition-all text-left cursor-pointer shadow-xs hover:shadow-sm ${card.bgHover}`}
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="w-11 h-11 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                          <Icon className={`w-5 h-5 ${card.accent}`} />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm font-display font-bold text-[#061E30] truncate">{card.label}</div>
+                          <div className="text-xs text-slate-500 truncate mt-0.5">{card.subtitle}</div>
+                        </div>
+                      </div>
+                      <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#087CF0] group-hover:translate-x-0.5 transition-all shrink-0" />
+                    </button>
+                  );
+                })}
               </div>
 
-              {/* Security & Compliance Notice */}
-              <div className="pt-4 border-t border-slate-100 space-y-2 text-xs text-slate-500">
+              <div className="pt-4 border-t border-slate-100 space-y-1.5 text-xs text-slate-500">
                 <div className="flex items-center gap-1.5 text-slate-700 font-medium">
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981]" />
-                  <span>Cryptographically Verified Firebase ID Tokens + PostgreSQL RBAC</span>
+                  <span>Direct Workspace Access Enabled</span>
                 </div>
                 <p className="leading-relaxed">
-                  Both personal <strong>@gmail.com</strong> and Google Workspace accounts are supported. Authorized
-                  administrators can switch seamlessly across Admin Server, Diagnostic Center, Doctor Workstation, and
-                  Customer Portal after sign-in.
+                  You can switch freely between Diagnostic Center, Doctor Workstation, Admin Server, and Customer Portal
+                  from the sidebar anytime.
                 </p>
               </div>
             </div>

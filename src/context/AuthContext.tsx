@@ -52,21 +52,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       setError(null);
       const user = auth.currentUser;
-      if (!user) {
-        setProfile(null);
-        setOrganization(null);
-        setOrganizations([]);
-        return false;
-      }
-
-      if (forceTokenRefresh) {
+      if (user && forceTokenRefresh) {
         await user.getIdToken(true);
       }
 
       const res = await authFetch('/api/me');
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Failed to load authenticated profile (HTTP ${res.status})`);
+        throw new Error(body.error || `Failed to load workspace profile (HTTP ${res.status})`);
       }
       const data = await res.json();
       setProfile(data.user);
@@ -86,15 +79,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
-      if (fbUser) {
-        // Avoid double-fetching while manual loginWithGoogle is actively refreshing token & syncing
-        if (!manualSignInRef.current) {
-          await fetchProfile(false);
-        }
-      } else {
-        setProfile(null);
-        setOrganization(null);
-        setOrganizations([]);
+      if (!manualSignInRef.current) {
+        await fetchProfile(false);
       }
       setLoading(false);
     });

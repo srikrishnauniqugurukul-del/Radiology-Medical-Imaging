@@ -78,16 +78,58 @@ const uploadDicomMiddleware = multer({
   },
 });
 
-// Sync authenticated Firebase user into PostgreSQL and attach req.dbUser
+// Sync authenticated Firebase user (or direct workspace owner when login is disabled) into PostgreSQL
 async function attachDbUser(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     await ensureSeeded();
-    const uid = req.user!.uid;
-    const email = (req.user!.email ?? '').toLowerCase();
-    const displayName = req.user!.name || (email === OWNER_EMAIL ? 'Srikrishna bar' : email.split('@')[0] || 'Bongo IQ User');
 
     const firstOrg = await db.select().from(organizations).limit(1);
     const defaultOrgId = firstOrg[0]?.id ?? null;
+
+    if (!req.user) {
+      // Direct workspace access mode (REQUIRE_AUTH !== 'true')
+      const ownerRows = await db.select().from(users).where(eq(users.email, OWNER_EMAIL)).limit(1);
+      let record = ownerRows[0];
+      if (!record) {
+        const [inserted] = await db
+          .insert(users)
+          .values({
+            uid: 'workspace-direct-owner',
+            email: OWNER_EMAIL,
+            fullName: 'Srikrishna bar',
+            role: 'Super Admin',
+            organizationId: defaultOrgId,
+            phone: '9002413094',
+            credentials: 'Project Owner & Platform Administrator',
+            isActive: true,
+            lastLoginAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: users.uid,
+            set: { role: 'Super Admin', isActive: true, lastLoginAt: new Date() },
+          })
+          .returning();
+        record = inserted;
+      }
+      req.dbUser = {
+        id: record.id,
+        uid: record.uid,
+        email: record.email,
+        fullName: record.fullName,
+        role: record.role,
+        organizationId: record.organizationId ?? defaultOrgId,
+        branchId: record.branchId,
+        credentials: record.credentials,
+        phone: record.phone,
+      };
+      next();
+      return;
+    }
+
+    const uid = req.user.uid;
+    const email = (req.user.email ?? '').toLowerCase();
+    const displayName = req.user.name || (email === OWNER_EMAIL ? 'Srikrishna bar' : email.split('@')[0] || 'Bongo IQ User');
+
     const defaultRole = email === OWNER_EMAIL ? 'Super Admin' : 'Company Admin';
 
     const existing = await db.select().from(users).where(eq(users.uid, uid)).limit(1);

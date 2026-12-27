@@ -18,6 +18,8 @@ export interface AuthRequest extends Request {
   };
 }
 
+export const AUTH_REQUIRED = process.env['REQUIRE_AUTH'] === 'true';
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -25,12 +27,20 @@ export const requireAuth = async (
 ): Promise<void> => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    if (!AUTH_REQUIRED) {
+      next();
+      return;
+    }
     res.status(401).json({ error: 'Unauthorized: Missing authentication token' });
     return;
   }
 
   const token = authHeader.slice('Bearer '.length).trim();
   if (!token) {
+    if (!AUTH_REQUIRED) {
+      next();
+      return;
+    }
     res.status(401).json({ error: 'Unauthorized: Empty token' });
     return;
   }
