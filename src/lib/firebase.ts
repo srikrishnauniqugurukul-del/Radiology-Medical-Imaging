@@ -69,6 +69,15 @@ export function formatFirebaseAuthError(err: unknown): string {
   }
 }
 
+const API_BASE_URL = String(import.meta.env?.['VITE_API_BASE_URL'] ?? '').replace(/\/+$/, '');
+
+export function resolveApiUrl(input: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(input)) {
+    return input;
+  }
+  return `${API_BASE_URL}${input.startsWith('/') ? input : `/${input}`}`;
+}
+
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
   try {
     await auth.authStateReady();
@@ -76,6 +85,7 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
     // Proceed without Firebase token in direct workspace mode
   }
   const user = auth.currentUser;
+  const targetUrl = resolveApiUrl(input);
 
   const doFetch = async (forceRefresh: boolean) => {
     const headers = new Headers(init.headers);
@@ -86,7 +96,7 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
     if (typeof init.body === 'string' && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    return fetch(input, { ...init, headers });
+    return fetch(targetUrl, { ...init, headers });
   };
 
   const response = await doFetch(false);

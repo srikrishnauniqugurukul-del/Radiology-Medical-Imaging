@@ -68,7 +68,7 @@ const PORTAL_CARDS: {
 
 export function LoginPage() {
   const navigate = useNavigate();
-  const { error, refreshProfile } = useAuth();
+  const { error, apiOffline, refreshProfile } = useAuth();
 
   const handleOpenPortal = (portal: TargetPortal, path: string) => {
     try {
@@ -161,7 +161,13 @@ export function LoginPage() {
               </div>
 
               {error && (
-                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center justify-between gap-2">
+                <div
+                  className={`p-3 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+                    apiOffline
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-red-50 border-red-200 text-red-700'
+                  }`}
+                >
                   <span>{error}</span>
                   <button
                     type="button"

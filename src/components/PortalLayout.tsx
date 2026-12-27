@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bell,
   Building2,
@@ -108,7 +109,7 @@ interface PortalLayoutProps {
 }
 
 export function PortalLayout({ mode, title, subtitle, actions, children }: PortalLayoutProps) {
-  const { profile, organization, organizations, switchOrganization, lang, setLang } = useAuth();
+  const { profile, organization, organizations, switchOrganization, lang, setLang, apiOffline, refreshProfile } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -493,6 +494,23 @@ export function PortalLayout({ mode, title, subtitle, actions, children }: Porta
 
         {/* Main Scrollable Viewport */}
         <main className={`flex-1 overflow-x-hidden transition-all ${expandedMainView ? 'p-4 lg:p-8 text-[15px]' : 'p-4 lg:p-6'}`}>
+          {apiOffline && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/70 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                <span>
+                  Backend API server is not connected on <strong>{window.location.hostname}</strong> (static host / HTTP 404). Live patient orders, studies, and reports require the full-stack server URL.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => refreshProfile()}
+                className="font-semibold underline hover:text-amber-800 shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {children}
         </main>
       </div>

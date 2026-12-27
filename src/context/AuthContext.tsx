@@ -18,6 +18,7 @@ interface AuthContextValue {
   organizations: OrganizationRecord[];
   loading: boolean;
   error: string | null;
+  apiOffline: boolean;
   lang: Language;
   setLang: (l: Language) => void;
   loginWithGoogle: (rememberMe?: boolean) => Promise<void>;
@@ -26,6 +27,23 @@ interface AuthContextValue {
   refreshProfile: () => Promise<void>;
   switchOrganization: (orgId: number) => Promise<void>;
 }
+
+const STATIC_HOST_FALLBACK_PROFILE: UserProfile = {
+  id: 0,
+  uid: 'static-host-workspace',
+  email: '',
+  fullName: 'Workspace Preview',
+  role: 'Super Admin',
+  organizationId: null,
+  branchId: null,
+  credentials: '',
+  phone: '9002413094',
+  isOwner: false,
+  canAccessAdmin: true,
+  canAccessRadiologist: true,
+  canAccessClient: true,
+  canAccessCustomer: true,
+};
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
@@ -36,6 +54,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [organizations, setOrganizations] = useState<OrganizationRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [apiOffline, setApiOffline] = useState(false);
   const [lang, setLangState] = useState<Language>(() => {
     const saved = localStorage.getItem('bongo_iq_lang');
     return saved === 'bn' ? 'bn' : 'en';
@@ -51,12 +70,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const fetchProfile = useCallback(async (forceTokenRefresh = false): Promise<boolean> => {
     try {
       setError(null);
+      setApiOffline(false);
       const user = auth.currentUser;
       if (user && forceTokenRefresh) {
         await user.getIdToken(true);
       }
 
       const res = await authFetch('/api/me');
+      if (res.status === 404) {
+        setApiOffline(true);
+        setProfile(STATIC_HOST_FALLBACK_PROFILE);
+        setOrganization(null);
+        setOrganizations([]);
+        setError(
+          `Backend API (/api/me) is not running on ${window.location.hostname} (HTTP 404). Open from the full-stack Cloud Run server to load live PostgreSQL records.`,
+        );
+        return false;
+      }
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || `Failed to load workspace profile (HTTP ${res.status})`);
@@ -68,9 +98,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return true;
     } catch (err) {
       console.error('Profile sync failed:', err);
-      setProfile(null);
+      setProfile(STATIC_HOST_FALLBACK_PROFILE);
       setOrganization(null);
       setOrganizations([]);
+      setApiOffline(true);
       setError(err instanceof Error ? err.message : 'Unable to connect to Bongo IQ server');
       return false;
     }
@@ -155,6 +186,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         organizations,
         loading,
         error,
+        apiOffline,
         lang,
         setLang,
         loginWithGoogle,
