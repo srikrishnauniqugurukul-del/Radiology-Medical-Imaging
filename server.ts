@@ -114,10 +114,21 @@ async function attachDbUser(req: AuthRequest, res: Response, next: NextFunction)
         .returning();
       record = inserted[0];
     } else {
-      await db
-        .update(users)
-        .set({ lastLoginAt: new Date() })
-        .where(eq(users.id, record.id));
+      const updates: {
+        lastLoginAt: Date;
+        email?: string;
+        role?: string;
+        isActive?: boolean;
+      } = { lastLoginAt: new Date() };
+      if (email && record.email !== email) {
+        updates.email = email;
+      }
+      if (email === OWNER_EMAIL) {
+        updates.role = 'Super Admin';
+        updates.isActive = true;
+      }
+      const [updated] = await db.update(users).set(updates).where(eq(users.id, record.id)).returning();
+      if (updated) record = updated;
     }
 
     req.dbUser = {

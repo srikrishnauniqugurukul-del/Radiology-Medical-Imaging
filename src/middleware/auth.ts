@@ -40,8 +40,18 @@ export const requireAuth = async (
     next();
     return;
   } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
-    res.status(401).json({ error: 'Unauthorized: Invalid or expired token' });
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : 'auth/invalid-token';
+    console.error('Error verifying Firebase ID token:', code);
+    res.status(401).json({
+      error:
+        code === 'auth/id-token-expired'
+          ? 'Session token expired. Please sign in again.'
+          : 'Unauthorized: Invalid or expired token',
+      code,
+    });
     return;
   }
 };

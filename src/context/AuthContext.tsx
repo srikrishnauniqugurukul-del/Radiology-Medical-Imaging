@@ -1,7 +1,14 @@
 // src/context/AuthContext.tsx
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { auth, authFetch, logOut, signInWithGoogle } from '../lib/firebase';
+import {
+  auth,
+  authFetch,
+  configureAuthPersistence,
+  formatFirebaseAuthError,
+  logOut,
+  signInWithGoogle,
+} from '../lib/firebase';
 import type { Language, OrganizationRecord, UserProfile } from '../types/bongo';
 
 interface AuthContextValue {
@@ -13,8 +20,9 @@ interface AuthContextValue {
   error: string | null;
   lang: Language;
   setLang: (l: Language) => void;
-  loginWithGoogle: () => Promise<void>;
+  loginWithGoogle: (rememberMe?: boolean) => Promise<void>;
   signOutUser: () => Promise<void>;
+  clearAndResetSession: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   switchOrganization: (orgId: number) => Promise<void>;
 }
@@ -33,26 +41,45 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return saved === 'bn' ? 'bn' : 'en';
   });
 
+  const manualSignInRef = useRef(false);
+
   const setLang = (l: Language) => {
     setLangState(l);
     localStorage.setItem('bongo_iq_lang', l);
   };
 
-  const fetchProfile = useCallback(async () => {
+  const fetchProfile = useCallback(async (forceTokenRefresh = false): Promise<boolean> => {
     try {
       setError(null);
+      const user = auth.currentUser;
+      if (!user) {
+        setProfile(null);
+        setOrganization(null);
+        setOrganizations([]);
+        return false;
+      }
+
+      if (forceTokenRefresh) {
+        await user.getIdToken(true);
+      }
+
       const res = await authFetch('/api/me');
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || 'Failed to load authenticated profile');
+        throw new Error(body.error || `Failed to load authenticated profile (HTTP ${res.status})`);
       }
       const data = await res.json();
       setProfile(data.user);
       setOrganization(data.organization);
       setOrganizations(data.organizations || []);
+      return true;
     } catch (err) {
       console.error('Profile sync failed:', err);
+      setProfile(null);
+      setOrganization(null);
+      setOrganizations([]);
       setError(err instanceof Error ? err.message : 'Unable to connect to Bongo IQ server');
+      return false;
     }
   }, []);
 
@@ -60,7 +87,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
       if (fbUser) {
-        await fetchProfile();
+        // Avoid double-fetching while manual loginWithGoogle is actively refreshing token & syncing
+        if (!manualSignInRef.current) {
+          await fetchProfile(false);
+        }
       } else {
         setProfile(null);
         setOrganization(null);
@@ -71,21 +101,53 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsub();
   }, [fetchProfile]);
 
-  const loginWithGoogle = async () => {
+  const loginWithGoogle = async (rememberMe = true) => {
     setError(null);
+    manualSignInRef.current = true;
     try {
-      await signInWithGoogle();
+      await configureAuthPersistence(rememberMe);
+      const cred = await signInWithGoogle();
+      setFirebaseUser(cred.user);
+      // Force-refresh ID token and sync DB profile immediately (fixes cases where onAuthStateChanged doesn't re-fire)
+      const ok = await fetchProfile(true);
+      if (!ok) {
+        throw new Error('Google sign-in succeeded, but profile sync with the server failed. Please retry.');
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google Sign-In failed';
+      const msg = formatFirebaseAuthError(err);
       setError(msg);
       throw err;
+    } finally {
+      manualSignInRef.current = false;
+      setLoading(false);
     }
   };
 
   const signOutUser = async () => {
+    setError(null);
     await logOut();
+    setFirebaseUser(null);
     setProfile(null);
     setOrganization(null);
+    setOrganizations([]);
+  };
+
+  const clearAndResetSession = async () => {
+    setError(null);
+    try {
+      sessionStorage.removeItem('bongo_preferred_portal');
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      await logOut();
+    } catch {
+      // ignore sign-out errors on corrupted session
+    }
+    setFirebaseUser(null);
+    setProfile(null);
+    setOrganization(null);
+    setOrganizations([]);
   };
 
   const switchOrganization = async (orgId: number) => {
@@ -94,7 +156,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({ organizationId: orgId }),
     });
     if (res.ok) {
-      await fetchProfile();
+      await fetchProfile(false);
     }
   };
 
@@ -111,7 +173,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setLang,
         loginWithGoogle,
         signOutUser,
-        refreshProfile: fetchProfile,
+        clearAndResetSession,
+        refreshProfile: async () => {
+          await fetchProfile(true);
+        },
         switchOrganization,
       }}
     >
